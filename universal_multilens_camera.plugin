@@ -1,0 +1,3073 @@
+import math
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+import hook_utils as _hook_utils
+import java as _java_mod
+from java import jclass, jfloat
+_jcast = getattr(_java_mod, "cast", None)
+_jarray = getattr(_java_mod, "jarray", None)
+try:
+    _OBJECT_ARRAY_TYPE = _jarray(jclass("java.lang.Object")) if _jarray is not None else None
+except Exception:
+    _OBJECT_ARRAY_TYPE = None
+from base_plugin import BasePlugin, MethodHook
+from hook_utils import (
+    find_class,
+    get_private_field,
+    get_static_private_field,
+    set_private_field,
+    set_static_private_field,
+)
+from ui.settings import Divider, Header, Input, Switch, Text
+from android_utils import copy_to_clipboard, run_on_ui_thread
+
+__id__ = "vivo_x200_telephoto"
+__name__ = "Universal Multi-Lens Camera (CameraX)"
+__description__ = (
+    "Плавное переключение объективов без сброса на фронтальную камеру и скачков зума "
+    "(проверено на vivo X200 Pro; автоопределение и ручная калибровка для других устройств — экспериментально)"
+)
+__author__ = "TirCendelius"
+__version__ = "2.1.1"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+
+# Constants from CameraCharacteristics / CameraMetadata
+_LENS_FACING_BACK = 1
+_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE = 0
+
+# CameraState.StateError codes (androidx.camera.core.CameraState)
+# Fatal sensor/stream errors ban the lens immediately; external/policy errors fall back without banning.
+_CAMERA_ERROR_FATAL_CODES = (4, 6, 8)  # STREAM_CONFIG, CAMERA_FATAL_ERROR, CAMERA_REMOVED
+_CAMERA_ERROR_NO_BAN_CODES = (1, 2, 5, 7)  # MAX_IN_USE, IN_USE, CAMERA_DISABLED, DND
+
+_COLLECTION_PARAM_TYPES = (
+    "java.util.List",
+    "java.util.LinkedHashSet",
+    "java.util.Set",
+    "java.util.Collection",
+)
+_IGNORED_SELECTOR_RETURN_TYPES = (
+    "void",
+    "boolean",
+    "byte",
+    "short",
+    "char",
+    "int",
+    "long",
+    "float",
+    "double",
+    "java.lang.Void",
+    "java.lang.Boolean",
+    "java.lang.Integer",
+    "java.lang.String",
+    "androidx.camera.core.CameraSelector",
+)
+
+
+def _parse_float(value: Any, default: float, min_val: float, max_val: float) -> float:
+    try:
+        parsed = float(str(value).strip().replace(",", "."))
+        if not math.isfinite(parsed):
+            return default
+        return max(min_val, min(max_val, parsed))
+    except Exception:
+        return default
+
+
+def _parse_lens_spec(raw: str) -> Optional[Tuple[str, Optional[float], Optional[float]]]:
+    """Parse 'ID:switch:optical', 'ID:optical', or 'ID'."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split(":")]
+    cam_id = parts[0] if parts else ""
+    if not cam_id:
+        return None
+    if len(parts) == 1:
+        return (cam_id, None, None)
+    if len(parts) == 2:
+        if not parts[1]:
+            return (cam_id, None, None)
+        try:
+            v = float(parts[1].replace(",", "."))
+            return (cam_id, None, v)
+        except Exception:
+            return (cam_id, None, None)
+    try:
+        sw = float(parts[1].replace(",", ".")) if parts[1] else None
+    except Exception:
+        sw = None
+    try:
+        opt = float(parts[2].replace(",", ".")) if parts[2] else None
+    except Exception:
+        opt = None
+    return (cam_id, sw, opt)
+
+
+def _to_java_class(cls_or_name):
+    if cls_or_name is None:
+        return None
+    if hasattr(_hook_utils, "java_class"):
+        try:
+            jc = _hook_utils.java_class(cls_or_name)
+            if jc is not None and hasattr(jc, "getDeclaredMethods"):
+                return jc
+        except Exception:
+            pass
+    if hasattr(cls_or_name, "getDeclaredMethods"):
+        return cls_or_name
+    obj = cls_or_name
+    if isinstance(cls_or_name, str):
+        try:
+            obj = find_class(cls_or_name)
+        except Exception:
+            obj = None
+        if obj is not None and hasattr(obj, "getDeclaredMethods"):
+            return obj
+    if obj is not None and _jcast is not None:
+        try:
+            casted = _jcast(jclass("java.lang.Class"), obj)
+            if casted is not None and hasattr(casted, "getDeclaredMethods"):
+                return casted
+        except Exception:
+            pass
+    if obj is not None:
+        cls_attr = getattr(obj, "class_", None)
+        if cls_attr is not None and hasattr(cls_attr, "getDeclaredMethods"):
+            return cls_attr
+    if isinstance(cls_or_name, str):
+        try:
+            ctx = _static_field(
+                "org.telegram.messenger.ApplicationLoader", "applicationContext"
+            )
+            if ctx is not None:
+                loaded = ctx.getClassLoader().loadClass(cls_or_name)
+                if loaded is not None and hasattr(loaded, "getDeclaredMethods"):
+                    return loaded
+        except Exception:
+            pass
+        try:
+            loaded = jclass("java.lang.Class").forName(cls_or_name)
+            if loaded is not None and hasattr(loaded, "getDeclaredMethods"):
+                return loaded
+        except Exception:
+            pass
+    return obj if (obj is not None and hasattr(obj, "getDeclaredMethods")) else None
+
+
+def _resolve_method(cls_or_name, method_name: str, *param_types):
+    if hasattr(_hook_utils, "get_method"):
+        try:
+            m = _hook_utils.get_method(cls_or_name, method_name, *param_types)
+            if m is not None:
+                return m
+        except Exception:
+            pass
+    jcls = _to_java_class(cls_or_name)
+    if jcls is None:
+        return None
+    param_jclasses = [_to_java_class(pt) for pt in param_types]
+    cur = jcls
+    while cur is not None:
+        try:
+            if param_jclasses and all(p is not None for p in param_jclasses):
+                m = cur.getDeclaredMethod(method_name, *param_jclasses)
+            elif not param_jclasses:
+                m = cur.getDeclaredMethod(method_name)
+            else:
+                m = None
+            if m is not None:
+                m.setAccessible(True)
+                return m
+        except Exception:
+            pass
+        try:
+            methods = cur.getDeclaredMethods()
+            if methods is not None:
+                for m in methods:
+                    try:
+                        if str(m.getName()) != method_name:
+                            continue
+                        ptypes = m.getParameterTypes()
+                        n_params = len(ptypes) if ptypes is not None else 0
+                        if n_params == len(param_jclasses):
+                            m.setAccessible(True)
+                            return m
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            cur = cur.getSuperclass()
+        except Exception:
+            break
+    return None
+
+
+def _invoke_method(method, target, *args):
+    if method is None:
+        return None
+    if _OBJECT_ARRAY_TYPE is not None:
+        try:
+            return method.invoke(target, _OBJECT_ARRAY_TYPE(list(args)))
+        except TypeError:
+            pass
+    if not args:
+        try:
+            return method.invoke(target)
+        except TypeError:
+            return method.invoke(target, None)
+    return method.invoke(target, *args)
+
+
+def _static_field(cls_or_name, field_name: str, default=None):
+    cls = None
+    if isinstance(cls_or_name, str):
+        try:
+            cls = find_class(cls_or_name)
+        except Exception:
+            cls = None
+    else:
+        cls = cls_or_name
+    if cls is not None:
+        try:
+            val = get_static_private_field(cls, field_name)
+            if val is not None:
+                return val
+        except Exception:
+            pass
+    try:
+        if isinstance(cls_or_name, str):
+            val = getattr(jclass(cls_or_name), field_name, None)
+            if val is not None:
+                return val
+        elif cls is not None:
+            val = getattr(cls, field_name, None)
+            if val is not None:
+                return val
+    except Exception:
+        pass
+    return default
+
+
+def _get_characteristic_keys(chars_cls) -> Dict[str, Any]:
+    key_names = (
+        "LENS_FACING",
+        "LENS_INFO_AVAILABLE_FOCAL_LENGTHS",
+        "SENSOR_INFO_PHYSICAL_SIZE",
+        "SENSOR_INFO_ACTIVE_ARRAY_SIZE",
+        "SENSOR_INFO_PIXEL_ARRAY_SIZE",
+        "SENSOR_ORIENTATION",
+        "CONTROL_ZOOM_RATIO_RANGE",
+        "SCALER_AVAILABLE_MAX_DIGITAL_ZOOM",
+        "REQUEST_AVAILABLE_CAPABILITIES",
+        "SCALER_STREAM_CONFIGURATION_MAP",
+    )
+    keys: Dict[str, Any] = {}
+    src = chars_cls if chars_cls is not None else "android.hardware.camera2.CameraCharacteristics"
+    for name in key_names:
+        val = _static_field(src, name, None)
+        if val is None and not isinstance(src, str):
+            val = _static_field("android.hardware.camera2.CameraCharacteristics", name, None)
+        keys[name] = val
+    return keys
+
+
+def _safe_java_identity(obj: Any) -> Optional[int]:
+    if obj is None:
+        return None
+    try:
+        SystemProxy = jclass("java.lang.System")
+        if SystemProxy is not None:
+            return int(SystemProxy.identityHashCode(obj))
+    except Exception:
+        pass
+    try:
+        m = _resolve_method("java.lang.System", "identityHashCode", "java.lang.Object")
+        if m is not None:
+            return int(_invoke_method(m, None, obj))
+    except Exception:
+        pass
+    return id(obj)
+
+
+def _same_java_obj(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return a is b
+    if a is b:
+        return True
+    try:
+        return bool(a.equals(b))
+    except Exception:
+        try:
+            return _safe_java_identity(a) == _safe_java_identity(b)
+        except Exception:
+            return False
+
+
+def _java_collection_to_list(col: Any) -> List[Any]:
+    if col is None:
+        return []
+    if hasattr(col, "size") and hasattr(col, "get"):
+        return [col.get(i) for i in range(int(col.size()))]
+    if hasattr(col, "toArray"):
+        arr = col.toArray()
+        return [arr[i] for i in range(len(arr))] if arr is not None else []
+    if hasattr(col, "iterator"):
+        out = []
+        it = col.iterator()
+        while it.hasNext():
+            out.append(it.next())
+        return out
+    return list(col)
+
+
+def _count_hook_result(res: Any) -> Optional[int]:
+    if res is None:
+        return None
+    if hasattr(res, "size"):
+        try:
+            return int(res.size())
+        except Exception:
+            pass
+    try:
+        return len(res)
+    except Exception:
+        return 1
+
+
+class AuxLens:
+    __slots__ = (
+        "camera_id",
+        "is_physical",
+        "kind",
+        "optical_ratio",
+        "switch_ratio",
+        "down_ratio",
+        "focal_mm",
+        "megapixels",
+        "max_hw_zoom",
+    )
+
+    def __init__(
+        self,
+        camera_id: str,
+        is_physical: bool,
+        kind: str,
+        optical_ratio: float,
+        switch_ratio: float,
+        down_ratio: float,
+        focal_mm: float = 0.0,
+        megapixels: float = 0.0,
+        max_hw_zoom: float = 1.0,
+    ):
+        self.camera_id = str(camera_id)
+        self.is_physical = bool(is_physical)
+        self.kind = str(kind)  # "ultrawide" | "tele"
+        self.optical_ratio = float(optical_ratio)
+        self.switch_ratio = float(switch_ratio)
+        self.down_ratio = float(down_ratio)
+        self.focal_mm = float(focal_mm)
+        self.megapixels = float(megapixels)
+        self.max_hw_zoom = max(1.0, float(max_hw_zoom))
+
+    def describe(self) -> str:
+        mode = "physical" if self.is_physical else f"standalone(hwMax={self.max_hw_zoom:.1f}x)"
+        return (
+            f"{self.kind}(id={self.camera_id}, {mode}, "
+            f"opt={self.optical_ratio:.2f}x, on>={self.switch_ratio:.2f}x, "
+            f"off<={self.down_ratio:.2f}x, f={self.focal_mm:.2f}mm, "
+            f"{self.megapixels:.1f}MP)"
+        )
+
+
+# ---------------------------------------------------------------------------
+# CameraXSession / Framework Hooks
+# ---------------------------------------------------------------------------
+
+
+class DisableDualCameraHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if self.plugin.is_plugin_enabled():
+            param.setResult(False)
+
+
+class ExtendedFpsHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if (
+            self.plugin.is_plugin_enabled()
+            and bool(self.plugin.get_setting("force_30fps_back", True))
+            and self.plugin.active_session is not None
+            and not self.plugin.is_front_active
+        ):
+            param.setResult(False)
+
+
+class CreateSurfaceProviderHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        try:
+            if len(param.args) >= 2 and param.args[1] is not None:
+                h = _safe_java_identity(param.args[1])
+                if h is not None:
+                    self.plugin._record_surface_hash(h)
+        except Exception:
+            pass
+
+
+class InstantCamera2GuardHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if not self.plugin.is_plugin_enabled():
+            return
+        try:
+            ExteraConfig = jclass("com.exteragram.messenger.ExteraConfig")
+            cam_type = ExteraConfig.getCameraType()
+            if cam_type is not None and str(cam_type.name()) == "CAMERA_X":
+                param.setResult(False)
+                self.plugin._trace("InstantCameraViewBase.isCamera2Enabled -> False (keep CameraX)")
+        except Exception:
+            pass
+
+
+class InitCameraHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        session = param.thisObject
+        self.plugin.active_session = session
+        self.plugin._ensure_session_methods(session)
+        is_front = bool(param.args[1]) if len(param.args) >= 2 else False
+        self.plugin.is_front_active = is_front
+        self.plugin.back_opened_in_session = not is_front
+        self.plugin.rebind_generation += 1
+        self.plugin.cooldown_timer_scheduled = False
+        self.plugin.reset_zoom_state(is_front=is_front, force_main_on_back=False)
+        self.plugin._trace(
+            f"initCamera front={is_front} desired={self.plugin.desired_aux_lens.camera_id if self.plugin.desired_aux_lens else None}"
+        )
+
+
+class SwitchCameraHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        # Never treat any internal rebind as a user camera flip.
+        if self.plugin.is_internal_rebind:
+            return
+        session = param.thisObject
+        self.plugin.active_session = session
+        self.plugin._ensure_session_methods(session)
+        cur_front = self.plugin._read_session_is_front(session)
+        new_front = not cur_front
+        self.plugin.is_front_active = new_front
+        # Invalidate any delayed internal rebind immediately.
+        self.plugin.rebind_generation += 1
+        self.plugin.cooldown_timer_scheduled = False
+        first_back_open = (not new_front) and (not self.plugin.back_opened_in_session)
+        if not new_front:
+            self.plugin.back_opened_in_session = True
+        self.plugin.reset_zoom_state(
+            is_front=new_front, force_main_on_back=(not first_back_open)
+        )
+        self.plugin._trace(
+            f"switchCamera user -> front={new_front} first_back={first_back_open}"
+        )
+
+
+class SortRoundPreviewSizesHook(MethodHook):
+    """Intersect Preview candidate sizes with the active physical sensor's SurfaceTexture sizes."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        phys_id = self.plugin.injecting_physical_id
+        if (
+            phys_id is None
+            or self.plugin.is_front_active
+            or not self.plugin.is_plugin_enabled()
+            or not param.args
+            or param.args[0] is None
+        ):
+            return
+        allowed = self.plugin.physical_surface_sizes.get(phys_id)
+        if not allowed:
+            return
+        try:
+            orig = _java_collection_to_list(param.args[0])
+            if not orig:
+                return
+            matched = []
+            for sz in orig:
+                try:
+                    if (int(sz.getWidth()), int(sz.getHeight())) in allowed:
+                        matched.append(sz)
+                except Exception:
+                    pass
+            if matched and len(matched) < len(orig):
+                filtered = jclass("java.util.ArrayList")()
+                for sz in matched:
+                    filtered.add(sz)
+                param.args[0] = filtered
+                self.plugin.hook_counts["preview_size_intersect"] = (
+                    self.plugin.hook_counts.get("preview_size_intersect", 0) + 1
+                )
+                if self.plugin._last_preview_intersect_seq != self.plugin._bind_seq:
+                    self.plugin._last_preview_intersect_seq = self.plugin._bind_seq
+                    self.plugin._trace(
+                        f"sortRoundPreviewSizes phys={phys_id}: {len(orig)}->{len(matched)}"
+                    )
+        except Exception:
+            pass
+
+
+class BindSingleUseCasesHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        session = param.thisObject
+        self.plugin.active_session = session
+        self.plugin._ensure_session_methods(session)
+        self.plugin._bind_seq += 1
+        self.plugin.active_zoom_livedata = None
+        # Clear any stale injection before discovery queries ProcessCameraProvider.
+        self.plugin.injecting_physical_id = None
+        self.plugin.injecting_standalone_id = None
+        self.plugin.hook_counts["bind_single"] = self.plugin.hook_counts.get("bind_single", 0) + 1
+
+        # Ensure lens discovery runs once CameraProvider is ready.
+        provider = None
+        try:
+            provider = get_private_field(session, "provider")
+        except Exception:
+            provider = None
+        if provider is not None and not self.plugin.discovery_done_with_provider:
+            self.plugin.discover_rear_lenses(provider=provider)
+            # Re-apply start-on-tele after real lenses are discovered during init.
+            if (
+                not self.plugin.is_front_active
+                and self.plugin.initial_tele_start_pending
+                and self.plugin.is_plugin_enabled()
+                and bool(self.plugin.get_setting("vivo_x200_start_on_tele", False))
+            ):
+                first_tele = self.plugin.get_primary_tele_lens()
+                if first_tele is not None:
+                    self.plugin.desired_aux_lens = first_tele
+                    self.plugin.current_zoom_ratio = max(
+                        first_tele.switch_ratio, first_tele.optical_ratio
+                    )
+
+        if self.plugin.is_plugin_enabled():
+            try:
+                set_private_field(session, "isDualMode", False)
+            except Exception:
+                pass
+
+        # HARD FRONT-CAMERA INVARIANT:
+        # Internal lens rebinds can NEVER bind the front camera.
+        if self.plugin.is_internal_rebind:
+            try:
+                set_private_field(session, "isFrontface", False)
+            except Exception:
+                pass
+            is_front = False
+            self.plugin.is_front_active = False
+        else:
+            is_front = self.plugin._read_session_is_front(session)
+            self.plugin.is_front_active = is_front
+
+        prev_bound = self.plugin.bound_aux_lens
+        target_lens = self.plugin.desired_aux_lens
+        if (
+            not is_front
+            and self.plugin.is_plugin_enabled()
+            and self.plugin._is_lens_usable(target_lens)
+        ):
+            if target_lens.is_physical:
+                self.plugin.injecting_physical_id = target_lens.camera_id
+                self.plugin.injecting_standalone_id = None
+            else:
+                self.plugin.injecting_physical_id = None
+                self.plugin.injecting_standalone_id = target_lens.camera_id
+            self.plugin.bound_aux_lens = target_lens
+        else:
+            self.plugin.injecting_physical_id = None
+            self.plugin.injecting_standalone_id = None
+            self.plugin.bound_aux_lens = None
+
+        # Clear CameraXSession's per-CameraSelector stabilization cache whenever entering
+        # or leaving a standalone lens, since DEFAULT_BACK_CAMERA is reused as the key.
+        if (
+            self.plugin.injecting_standalone_id is not None
+            or (prev_bound is not None and not prev_bound.is_physical)
+        ):
+            self.plugin._clear_stabilization_cache()
+
+        self.plugin._trace(
+            f"bindSingle.before front={is_front} phys={self.plugin.injecting_physical_id} "
+            f"standalone={self.plugin.injecting_standalone_id}"
+        )
+
+    def after_hooked_method(self, param):
+        session = param.thisObject
+        self.plugin.injecting_physical_id = None
+        self.plugin.injecting_standalone_id = None
+
+        cam = None
+        try:
+            cam = get_private_field(session, "camera")
+        except Exception:
+            cam = None
+
+        # Only reset fail count here if async CameraState observer wasn't hooked;
+        # otherwise wait for CameraState.Type.OPEN without error.
+        if (
+            cam is not None
+            and self.plugin.bound_aux_lens is not None
+            and not self.plugin._state_observer_hooked
+        ):
+            self.plugin.aux_fail_counts[self.plugin.bound_aux_lens.camera_id] = 0
+
+        self.plugin._trace(
+            f"bindSingle.after cam={cam is not None} "
+            f"bound={self.plugin.bound_aux_lens.camera_id if self.plugin.bound_aux_lens else None}"
+        )
+
+        # Runtime fallback if an auxiliary camera fails to bind synchronously.
+        if (
+            cam is None
+            and self.plugin.bound_aux_lens is not None
+            and not self.plugin._in_fallback_retry
+            and self.plugin.bind_single_method is not None
+        ):
+            bad_lens = self.plugin.bound_aux_lens
+            fails = self.plugin.aux_fail_counts.get(bad_lens.camera_id, 0) + 1
+            self.plugin.aux_fail_counts[bad_lens.camera_id] = fails
+            if fails >= 2:
+                self.plugin.failed_aux_ids.add(bad_lens.camera_id)
+            self.plugin.logger.warning(
+                f"Aux lens {bad_lens.camera_id} failed to bind (count={fails}); falling back to default back camera"
+            )
+            self.plugin._trace(
+                f"bindSingle.fallback bad_id={bad_lens.camera_id} fails={fails}"
+            )
+            if not bad_lens.is_physical:
+                self.plugin._clear_stabilization_cache()
+            self.plugin.bound_aux_lens = None
+            self.plugin.desired_aux_lens = None
+            self.plugin.is_switching_lens = True
+            self.plugin._in_fallback_retry = True
+            try:
+                _invoke_method(self.plugin.bind_single_method, session)
+            except Exception as e:
+                self.plugin.logger.error(f"Fallback bindSingleUseCases failed: {e}")
+            finally:
+                self.plugin._in_fallback_retry = False
+            return
+
+        try:
+            if cam is not None:
+                self.plugin.active_zoom_livedata = cam.getCameraInfo().getZoomState()
+            else:
+                self.plugin.active_zoom_livedata = None
+        except Exception:
+            self.plugin.active_zoom_livedata = None
+
+        self.plugin.smoothed_crop = self.plugin._compute_target_crop()
+        self.plugin.last_smooth_ts = time.monotonic()
+
+
+class CameraStateErrorHook(MethodHook):
+    """Track async CameraState transitions for the currently bound Camera only."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if not self.plugin.is_plugin_enabled() or self.plugin.is_front_active:
+            return
+        if not param.args or param.args[0] is None:
+            return
+        cam_state = param.args[0]
+        # Ignore stale callbacks emitted by previously unbound Camera instances.
+        if not self.plugin._is_current_camera_state(cam_state):
+            return
+        try:
+            error = cam_state.getError()
+        except Exception:
+            error = None
+        if error is None:
+            if self.plugin.bound_aux_lens is not None:
+                try:
+                    state_type = cam_state.getType()
+                    if state_type is not None and str(state_type.name()) == "OPEN":
+                        self.plugin.aux_fail_counts[self.plugin.bound_aux_lens.camera_id] = 0
+                except Exception:
+                    pass
+            return
+        self.plugin.handle_aux_camera_error(error)
+
+
+class RebindCameraHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if self.plugin.is_plugin_enabled():
+            try:
+                set_private_field(param.thisObject, "isDualMode", False)
+            except Exception:
+                pass
+
+    def after_hooked_method(self, param):
+        self.plugin.rebind_in_progress = False
+        session = param.thisObject
+        if (
+            self.plugin.is_plugin_enabled()
+            and not self.plugin.is_front_active
+            and _same_java_obj(session, self.plugin.active_session)
+            and not self.plugin._same_lens(
+                self.plugin.bound_aux_lens, self.plugin.desired_aux_lens
+            )
+        ):
+            self.plugin.trigger_rebind(session)
+
+
+class ApplyInitialZoomHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if not self.plugin.is_plugin_enabled() or self.plugin.is_front_active:
+            return
+        if (
+            self.plugin.is_switching_lens
+            or self.plugin.bound_aux_lens is not None
+            or self.plugin.desired_aux_lens is not None
+        ):
+            self.plugin.is_switching_lens = False
+            cam = param.args[0] if len(param.args) >= 1 else None
+            cam_ctrl = param.args[1] if len(param.args) >= 2 else None
+            if cam_ctrl is not None:
+                if self.plugin.bound_aux_lens is None:
+                    try:
+                        clamped_z = self.plugin._clamp_main_hw_zoom(
+                            self.plugin.current_zoom_ratio, cam=cam
+                        )
+                        self.plugin.current_zoom_ratio = clamped_z
+                        cam_ctrl.setZoomRatio(jfloat(clamped_z))
+                    except Exception:
+                        pass
+                elif self.plugin.bound_aux_lens.is_physical:
+                    try:
+                        cam_ctrl.setZoomRatio(jfloat(1.0))
+                    except Exception:
+                        pass
+                else:
+                    # Standalone module: apply clamped hardware ISP zoom ratio.
+                    try:
+                        applied_hw, _ = self.plugin._compute_standalone_zoom_split(
+                            self.plugin.current_zoom_ratio,
+                            self.plugin.bound_aux_lens,
+                            cam=cam,
+                        )
+                        cam_ctrl.setZoomRatio(jfloat(applied_hw))
+                    except Exception:
+                        pass
+            param.setResult(None)
+
+
+class ApplyWideAngleHook(MethodHook):
+    """Sync current_zoom_ratio when CameraXSession applies wide-angle start (sync or async)."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        if (
+            not self.plugin.is_plugin_enabled()
+            or self.plugin.is_front_active
+            or self.plugin.bound_aux_lens is not None
+            or self.plugin.desired_aux_lens is not None
+            or len(param.args) < 2
+            or param.args[1] is None
+        ):
+            return
+        try:
+            min_z = float(param.args[1].getMinZoomRatio())
+            if 0.3 <= min_z < 1.0:
+                self.plugin.current_zoom_ratio = min_z
+                self.plugin._trace(f"applyWideAngle synced wide-angle start={min_z:.2f}x")
+        except Exception:
+            pass
+
+
+class OutputConfigPhysicalIdHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        phys_id = self.plugin.injecting_physical_id
+        if phys_id is not None and not self.plugin.is_front_active:
+            param.args[0] = str(phys_id)
+            self.plugin.hook_counts["output_cfg_inject"] = (
+                self.plugin.hook_counts.get("output_cfg_inject", 0) + 1
+            )
+            self.plugin._trace(f"OutputConfig.setPhysicalCameraId -> {phys_id}")
+
+
+class UseCasePhysicalIdHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        phys_id = self.plugin.injecting_physical_id
+        if phys_id is not None and not self.plugin.is_front_active:
+            param.args[0] = str(phys_id)
+            self.plugin.hook_counts["usecase_inject"] = (
+                self.plugin.hook_counts.get("usecase_inject", 0) + 1
+            )
+
+
+class CameraSelectorFilterHook(MethodHook):
+    """R8-safe standalone camera routing via CameraSelector filter/select methods."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        target_id = self.plugin.injecting_standalone_id
+        if (
+            target_id is None
+            or self.plugin.is_front_active
+            or not self.plugin.is_plugin_enabled()
+            or self.plugin._in_selector_filter
+        ):
+            return
+        if not param.args or param.args[0] is None:
+            return
+        selector = param.thisObject
+        if (
+            self.plugin.default_front_selector is not None
+            and _same_java_obj(selector, self.plugin.default_front_selector)
+        ):
+            return
+
+        self.plugin._in_selector_filter = True
+        try:
+            items = _java_collection_to_list(param.args[0])
+            if not items:
+                return
+
+            matched = []
+            extracted_any = False
+            for item in items:
+                cid = self.plugin._extract_camera_id(item)
+                if cid is not None:
+                    extracted_any = True
+                    if cid == target_id:
+                        matched.append(item)
+
+            if not extracted_any:
+                return
+
+            rtype_name = ""
+            mname = "filter"
+            try:
+                method = getattr(param, "method", None)
+                if method is not None:
+                    mname = str(method.getName())
+                    rtype = method.getReturnType()
+                    if rtype is not None:
+                        rtype_name = str(rtype.getName())
+            except Exception:
+                pass
+
+            if rtype_name in ("java.util.List", "java.util.ArrayList", "java.util.Collection"):
+                out = jclass("java.util.ArrayList")()
+                for m in matched:
+                    out.add(m)
+                param.setResult(out)
+            elif rtype_name in ("java.util.LinkedHashSet", "java.util.Set"):
+                out = jclass("java.util.LinkedHashSet")()
+                for m in matched:
+                    out.add(m)
+                param.setResult(out)
+            elif matched:
+                # Single-camera selection (CameraSelector.select(LinkedHashSet) -> CameraInternal).
+                param.setResult(matched[0])
+            else:
+                return
+
+            if matched:
+                self.plugin.hook_counts["standalone_filter_inject"] = (
+                    self.plugin.hook_counts.get("standalone_filter_inject", 0) + 1
+                )
+                if self.plugin._last_standalone_trace_seq != self.plugin._bind_seq:
+                    self.plugin._last_standalone_trace_seq = self.plugin._bind_seq
+                    self.plugin._trace(f"CameraSelector.{mname} -> {target_id}")
+        except Exception as e:
+            self.plugin._trace(f"CameraSelector filter err: {type(e).__name__}: {e}")
+        finally:
+            self.plugin._in_selector_filter = False
+
+
+class SetZoomRatioHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if not self.plugin.is_plugin_enabled():
+            return
+        if self.plugin.is_front_active:
+            return
+
+        session = param.thisObject
+        self.plugin.active_session = session
+        self.plugin._ensure_session_methods(session)
+        self.plugin.hook_counts["set_zoom"] = self.plugin.hook_counts.get("set_zoom", 0) + 1
+
+        req_zoom = float(param.args[0])
+        if not math.isfinite(req_zoom):
+            param.setResult(None)
+            return
+
+        # Ignore InstantCameraZoomSlider.tryBind()'s automatic 1.0x/0.67x reset
+        # right after opening with start_on_tele enabled.
+        if (
+            self.plugin.initial_tele_start_pending
+            and time.monotonic() < self.plugin.tele_start_guard_until
+            and req_zoom <= 1.05
+        ):
+            self.plugin.initial_tele_start_pending = False
+            self.plugin._trace(f"setZoomRatio({req_zoom:.2f}) ignored (start_on_tele guard)")
+            param.setResult(None)
+            return
+
+        min_z = self.plugin.get_min_back_zoom()
+        max_z = self.plugin.get_max_zoom()
+        req_zoom = max(min_z, min(max_z, req_zoom))
+        self.plugin.current_zoom_ratio = req_zoom
+
+        current_ref = (
+            self.plugin.desired_aux_lens
+            if self.plugin.desired_aux_lens is not None
+            else self.plugin.bound_aux_lens
+        )
+        target_lens = self.plugin.choose_aux_lens(req_zoom, current=current_ref)
+
+        if not self.plugin._same_lens(
+            target_lens, self.plugin.desired_aux_lens
+        ) or not self.plugin._same_lens(target_lens, self.plugin.bound_aux_lens):
+            prev_id = self.plugin.bound_aux_lens.camera_id if self.plugin.bound_aux_lens else None
+            next_id = target_lens.camera_id if target_lens else None
+            self.plugin.desired_aux_lens = target_lens
+            self.plugin.is_switching_lens = True
+            self.plugin._trace(f"setZoomRatio({req_zoom:.2f}) transition {prev_id}->{next_id}")
+            self.plugin.trigger_rebind(session)
+
+        # Keep bound physical sensor's CameraControl zoom at 1.0f; for standalone
+        # modules, clamp hardware ISP zoom to maxZoomRatio and let OpenGL handle overflow.
+        # Also suppress main camera jump during the frame before an upward aux rebind.
+        if self.plugin.bound_aux_lens is not None:
+            if self.plugin.bound_aux_lens.is_physical:
+                param.setResult(None)
+            else:
+                applied_hw, _ = self.plugin._compute_standalone_zoom_split(
+                    req_zoom, self.plugin.bound_aux_lens
+                )
+                param.args[0] = jfloat(applied_hw)
+        elif target_lens is not None:
+            param.setResult(None)
+        else:
+            clamped_main = self.plugin._clamp_main_hw_zoom(req_zoom)
+            param.args[0] = jfloat(clamped_main)
+            has_higher_tele = any(
+                l.kind == "tele"
+                and l.switch_ratio > clamped_main
+                and self.plugin._is_lens_usable(l)
+                for l in self.plugin.aux_lenses
+            )
+            if req_zoom <= clamped_main or not has_higher_tele:
+                self.plugin.current_zoom_ratio = clamped_main
+
+
+class GetZoomRatioHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if self.plugin.is_plugin_enabled() and not self.plugin.is_front_active:
+            param.setResult(jfloat(self.plugin.current_zoom_ratio))
+
+
+class GetLinearZoomHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if self.plugin.is_plugin_enabled() and not self.plugin.is_front_active:
+            min_z = max(0.1, float(self.plugin.get_min_back_zoom()))
+            max_z = max(min_z + 0.01, float(self.plugin.get_max_zoom()))
+            cur = max(min_z, min(max_z, float(self.plugin.current_zoom_ratio)))
+            # CameraX linearZoom is linear in inverse focal length (crop factor).
+            inv_min = 1.0 / min_z
+            inv_max = 1.0 / max_z
+            span = inv_max - inv_min
+            if abs(span) > 1e-6:
+                lin = ((1.0 / cur) - inv_min) / span
+            else:
+                lin = 0.0
+            param.setResult(jfloat(max(0.0, min(1.0, lin))))
+
+
+class GetMinZoomRatioHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if self.plugin.is_plugin_enabled() and not self.plugin.is_front_active:
+            param.setResult(jfloat(self.plugin.get_min_back_zoom()))
+
+
+class GetMaxZoomRatioHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if self.plugin.is_plugin_enabled() and not self.plugin.is_front_active:
+            param.setResult(jfloat(self.plugin.get_max_zoom()))
+
+
+class FocusToPointHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if (
+            not self.plugin.is_plugin_enabled()
+            or self.plugin.is_front_active
+            or self.plugin.bound_aux_lens is None
+        ):
+            return
+        crop = float(self.plugin.smoothed_crop)
+        if crop <= 1.001:
+            return
+        try:
+            x = float(param.args[0])
+            y = float(param.args[1])
+            w = float(param.args[2])
+            h = float(param.args[3])
+            if w > 0.0 and h > 0.0:
+                cx = w * 0.5
+                cy = h * 0.5
+                param.args[0] = jfloat(cx + (x - cx) / crop)
+                param.args[1] = jfloat(cy + (y - cy) / crop)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# CameraLensSwitcher & InstantCameraZoomSlider conflict guards
+# ---------------------------------------------------------------------------
+
+
+class LensSwitcherBindHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        if self.plugin.is_plugin_enabled():
+            try:
+                set_private_field(param.thisObject, "guarded", False)
+            except Exception:
+                pass
+
+
+class LensSwitcherSuppressHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if (
+            self.plugin.is_plugin_enabled()
+            and self.plugin.active_session is not None
+            and not self.plugin.is_front_active
+        ):
+            param.setResult(None)
+
+
+class ZoomStateCallbackHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if (
+            self.plugin.is_plugin_enabled()
+            and not self.plugin.is_front_active
+            and (
+                self.plugin.bound_aux_lens is not None
+                or self.plugin.is_internal_rebind
+                or self.plugin.rebind_in_progress
+            )
+        ):
+            param.setResult(None)
+
+
+class ZoomSliderResetZoomHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        if (
+            self.plugin.is_plugin_enabled()
+            and not self.plugin.is_front_active
+            and bool(self.plugin.get_setting("vivo_x200_start_on_tele", False))
+            and self.plugin.initial_tele_start_pending
+        ):
+            self.plugin.initial_tele_start_pending = False
+            first_tele = self.plugin.get_primary_tele_lens()
+            if first_tele is not None:
+                start_zoom = max(first_tele.switch_ratio, first_tele.optical_ratio)
+                param.setResult(jfloat(start_zoom))
+
+
+# ---------------------------------------------------------------------------
+# Scoped, Time-Smoothed OpenGL SurfaceTexture Crop
+# ---------------------------------------------------------------------------
+
+
+class SurfaceTextureTransformHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        if (
+            self.plugin.active_session is None
+            or self.plugin.is_front_active
+            or not self.plugin.is_plugin_enabled()
+        ):
+            return
+
+        # Fail-closed: only transform SurfaceTextures known to belong to CameraXSession.
+        if not self.plugin.camera_surface_hashes:
+            return
+        st_hash = _safe_java_identity(param.thisObject)
+        if st_hash not in self.plugin.camera_surface_hashes:
+            return
+
+        target_crop = self.plugin._compute_target_crop()
+
+        now = time.monotonic()
+        dt = max(0.0, min(0.1, now - self.plugin.last_smooth_ts))
+        self.plugin.last_smooth_ts = now
+
+        prev = float(self.plugin.smoothed_crop)
+        if abs(target_crop - prev) <= 0.0015:
+            crop = target_crop
+        elif dt <= 0.0005:
+            # Same-frame dual read (encoder snapshot + preview draw) stays consistent.
+            crop = prev
+        else:
+            alpha = 1.0 - math.exp(-dt / 0.040)
+            crop = prev + (target_crop - prev) * alpha
+
+        self.plugin.smoothed_crop = crop
+
+        if crop <= 1.002:
+            return
+
+        try:
+            mtx = param.args[0]
+            if mtx is None:
+                return
+
+            s = 1.0 / crop
+            offset = 0.5 * (1.0 - s)
+
+            for r in range(4):
+                m_r = float(mtx[r])
+                m_4r = float(mtx[4 + r])
+                m_12r = float(mtx[12 + r])
+
+                mtx[12 + r] = jfloat(m_12r + offset * (m_r + m_4r))
+                mtx[r] = jfloat(m_r * s)
+                mtx[4 + r] = jfloat(m_4r * s)
+        except Exception:
+            pass
+
+
+class CloseCameraHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        if (
+            self.plugin.active_session is not None
+            and param.thisObject is not None
+            and not _same_java_obj(param.thisObject, self.plugin.active_session)
+        ):
+            return
+        had_session = self.plugin.active_session is not None
+        self.plugin.active_session = None
+        self.plugin.active_zoom_livedata = None
+        self.plugin.is_front_active = False
+        self.plugin.back_opened_in_session = False
+        self.plugin.rebind_generation += 1
+        self.plugin.cooldown_timer_scheduled = False
+        self.plugin.reset_zoom_state(is_front=False, force_main_on_back=False)
+        if had_session:
+            self.plugin._trace(
+                f"closeCamera reset session={_safe_java_identity(param.thisObject)}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Main Plugin Class
+# ---------------------------------------------------------------------------
+
+
+class VivoTelephotoPlugin(BasePlugin):
+    REBIND_COOLDOWN_SEC = 0.42
+
+    def __init__(self):
+        super().__init__()
+        self.active_session = None
+        self.active_zoom_livedata = None
+        self.is_front_active = False
+
+        # Rebind / injection state
+        self.bound_aux_lens: Optional[AuxLens] = None
+        self.desired_aux_lens: Optional[AuxLens] = None
+        self.injecting_physical_id: Optional[str] = None
+        self.injecting_standalone_id: Optional[str] = None
+        self.is_switching_lens = False
+        self.is_internal_rebind = False
+        self.rebind_in_progress = False
+        self.rebind_generation = 0
+        self.last_rebind_time = 0.0
+        self.cooldown_timer_scheduled = False
+        self.initial_tele_start_pending = False
+        self.tele_start_guard_until = 0.0
+        self.back_opened_in_session = False
+        self._in_fallback_retry = False
+        self._in_selector_filter = False
+        self._bind_seq = 0
+        self._error_handled_bind_seq = -1
+        self._last_standalone_trace_seq = -1
+        self._last_preview_intersect_seq = -1
+        self._state_observer_hooked = False
+        self._state_observer_status = "uninitialized"
+        self._selector_filter_hooked = False
+        self._selector_filter_status = "uninitialized"
+
+        # Zoom / crop state
+        self.current_zoom_ratio = 1.0
+        self.smoothed_crop = 1.0
+        self.last_smooth_ts = 0.0
+
+        # Lens discovery state
+        self.sdk_int = 30
+        self.logical_back_id: Optional[str] = None
+        self.logical_min_zoom = 1.0
+        self.logical_max_zoom = 10.0
+        self.detected_min_zoom = 1.0
+        self.physical_ids: Set[str] = set()
+        self.physical_surface_sizes: Dict[str, Set[Tuple[int, int]]] = {}
+        self.provider_back_ids: Set[str] = set()
+        self.valid_back_ids: Set[str] = set()
+        self.front_or_invalid_ids: Set[str] = set()
+        self.failed_aux_ids: Set[str] = set()
+        self.aux_fail_counts: Dict[str, int] = {}
+        self.aux_lenses: List[AuxLens] = []
+        self.discovery_done = False
+        self.discovery_done_with_provider = False
+        self.camera_surface_hashes: List[int] = []
+        self.diagnostics_lines: List[str] = []
+        self.hook_counts: Dict[str, int] = {}
+        self.hook_audit: Dict[str, Any] = {}
+        self.trace_events: List[str] = []
+        self.load_status: List[str] = []
+        self._t0 = time.monotonic()
+
+        # Cached Java classes/methods
+        self.CameraXSessionClass = None
+        self.CameraSelectorClass = None
+        self.default_back_selector = None
+        self.default_front_selector = None
+        self.rebind_camera_method = None
+        self.bind_single_method = None
+        self._c2_from_method = None
+        self._c2_from_proxy = None
+        self._cam_info_getter_cache: Dict[str, Any] = {}
+
+    def _safe_hook(self, cls, cls_label: str, method_name: str, hook) -> int:
+        key = f"{cls_label}.{method_name}"
+        if cls is None:
+            self.hook_audit[key] = "ERR:class_none"
+            return 0
+        try:
+            res = self.hook_all_methods(cls, method_name, hook)
+            cnt = _count_hook_result(res)
+            if cnt is None:
+                self.hook_audit[key] = "ok"
+                return 1
+            self.hook_audit[key] = cnt
+            return cnt
+        except Exception as e:
+            self.hook_audit[key] = f"ERR:{type(e).__name__}"
+            return 0
+
+    def _ensure_c2_from(self) -> bool:
+        if self._c2_from_method is not None or self._c2_from_proxy is not None:
+            return True
+        self._c2_from_method = _resolve_method(
+            "androidx.camera.camera2.interop.Camera2CameraInfo",
+            "from",
+            "androidx.camera.core.CameraInfo",
+        )
+        if self._c2_from_method is None:
+            try:
+                self._c2_from_proxy = getattr(
+                    jclass("androidx.camera.camera2.interop.Camera2CameraInfo"),
+                    "from",
+                    None,
+                )
+            except Exception:
+                self._c2_from_proxy = None
+        return self._c2_from_method is not None or self._c2_from_proxy is not None
+
+    def _c2_camera_id_from_info(self, cam_info) -> Optional[str]:
+        if cam_info is None or not self._ensure_c2_from():
+            return None
+        try:
+            if self._c2_from_method is not None:
+                c2_info = _invoke_method(self._c2_from_method, None, cam_info)
+            else:
+                c2_info = self._c2_from_proxy(cam_info)
+            if c2_info is not None:
+                return str(c2_info.getCameraId())
+        except Exception:
+            pass
+        return None
+
+    def _extract_camera_id(self, obj) -> Optional[str]:
+        """Extract Camera2 ID from either CameraInfo or CameraInternal/Camera."""
+        if obj is None:
+            return None
+
+        # 1. Direct CameraInfo -> Camera2CameraInfo.from(info).getCameraId()
+        cid = self._c2_camera_id_from_info(obj)
+        if cid is not None:
+            return cid
+
+        # 2. CameraInternal / Camera -> obj.getCameraInfo()
+        try:
+            fn = getattr(obj, "getCameraInfo", None)
+            if fn is not None:
+                info = fn()
+                if info is not None:
+                    cid = self._c2_camera_id_from_info(info)
+                    if cid is not None:
+                        return cid
+        except Exception:
+            pass
+
+        # 3. Reflection fallback for 0-arg method returning CameraInfo on wrapper class
+        try:
+            jcls = obj.getClass()
+            cls_name = str(jcls.getName())
+            if cls_name not in self._cam_info_getter_cache:
+                getter = None
+                try:
+                    methods = jcls.getMethods()
+                    if methods is not None:
+                        for m in methods:
+                            try:
+                                ptypes = m.getParameterTypes()
+                                if ptypes is not None and len(ptypes) != 0:
+                                    continue
+                                rtype = m.getReturnType()
+                                if (
+                                    rtype is not None
+                                    and str(rtype.getName()) == "androidx.camera.core.CameraInfo"
+                                ):
+                                    m.setAccessible(True)
+                                    getter = m
+                                    break
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                self._cam_info_getter_cache[cls_name] = getter
+            getter = self._cam_info_getter_cache.get(cls_name)
+            if getter is not None:
+                info = _invoke_method(getter, obj)
+                if info is not None:
+                    cid = self._c2_camera_id_from_info(info)
+                    if cid is not None:
+                        return cid
+        except Exception:
+            pass
+
+        # 4. Last resort: direct getCameraId()
+        try:
+            fn_id = getattr(obj, "getCameraId", None)
+            if fn_id is not None:
+                raw_id = fn_id()
+                if raw_id is not None:
+                    return str(raw_id)
+        except Exception:
+            pass
+
+        return None
+
+    def _record_surface_hash(self, h: int):
+        if h in self.camera_surface_hashes:
+            self.camera_surface_hashes.remove(h)
+        self.camera_surface_hashes.append(h)
+        if len(self.camera_surface_hashes) > 10:
+            self.camera_surface_hashes = self.camera_surface_hashes[-10:]
+
+    def _is_current_camera_state(self, cam_state) -> bool:
+        session = self.active_session
+        if session is None or cam_state is None:
+            return False
+        try:
+            cam = get_private_field(session, "camera")
+            if cam is None:
+                return False
+            cur_state = cam.getCameraInfo().getCameraState().getValue()
+            if cur_state is None:
+                return False
+            if cur_state is cam_state:
+                return True
+            return (
+                _safe_java_identity(cur_state) == _safe_java_identity(cam_state)
+                and _same_java_obj(cur_state, cam_state)
+            )
+        except Exception:
+            # Fail-closed: never attribute an unverifiable callback to the active lens.
+            return False
+
+    def _is_lens_usable(self, lens: Optional[AuxLens]) -> bool:
+        if lens is None:
+            return False
+        if (
+            lens.camera_id in self.failed_aux_ids
+            or lens.camera_id in self.front_or_invalid_ids
+        ):
+            return False
+        if lens.is_physical:
+            return True
+        return self._selector_filter_hooked and (lens.camera_id in self.provider_back_ids)
+
+    def handle_aux_camera_error(self, error):
+        bad_lens = self.bound_aux_lens
+        if bad_lens is None or self.active_session is None:
+            return
+        if self._error_handled_bind_seq == self._bind_seq:
+            return
+        self._error_handled_bind_seq = self._bind_seq
+
+        try:
+            code = int(error.getCode())
+        except Exception:
+            code = -1
+
+        cid = bad_lens.camera_id
+        banned = False
+        if code in _CAMERA_ERROR_FATAL_CODES:
+            self.failed_aux_ids.add(cid)
+            banned = True
+        elif code in _CAMERA_ERROR_NO_BAN_CODES:
+            # External or policy error (in use, disabled, DND): fall back without banning lens.
+            banned = False
+        else:
+            fails = self.aux_fail_counts.get(cid, 0) + 1
+            self.aux_fail_counts[cid] = fails
+            if fails >= 2:
+                self.failed_aux_ids.add(cid)
+                banned = True
+
+        self.logger.warning(
+            f"Async CameraState.StateError code={code} on aux lens {cid} "
+            f"(banned={banned}); falling back to default back camera"
+        )
+        self._trace(
+            f"CameraState.StateError code={code} id={cid} banned={banned} -> fallback"
+        )
+        self.desired_aux_lens = None
+        self.is_switching_lens = True
+        self.last_rebind_time = 0.0
+        self.trigger_rebind(self.active_session)
+
+    def _trace(self, msg: str):
+        ts = time.monotonic() - self._t0
+        self.trace_events.append(f"[{ts:6.2f}s] {msg}")
+        if len(self.trace_events) > 30:
+            self.trace_events = self.trace_events[-30:]
+
+    def _ensure_session_methods(self, session):
+        if session is None:
+            return
+        if self.rebind_camera_method is not None and self.bind_single_method is not None:
+            return
+        try:
+            cur = session.getClass()
+            while cur is not None:
+                try:
+                    methods = cur.getDeclaredMethods()
+                    if methods is not None:
+                        for m in methods:
+                            try:
+                                name = str(m.getName())
+                                if name not in ("rebindCamera", "bindSingleUseCases"):
+                                    continue
+                                ptypes = m.getParameterTypes()
+                                n_params = len(ptypes) if ptypes is not None else 0
+                                if n_params != 0:
+                                    continue
+                                m.setAccessible(True)
+                                if name == "rebindCamera" and self.rebind_camera_method is None:
+                                    self.rebind_camera_method = m
+                                    self._trace("Resolved rebindCamera via session.getClass()")
+                                elif name == "bindSingleUseCases" and self.bind_single_method is None:
+                                    self.bind_single_method = m
+                                    self._trace("Resolved bindSingleUseCases via session.getClass()")
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                if self.rebind_camera_method is not None and self.bind_single_method is not None:
+                    break
+                try:
+                    cur = cur.getSuperclass()
+                except Exception:
+                    break
+        except Exception as e:
+            self._trace(f"session.getClass() resolve failed: {e}")
+
+    def is_plugin_enabled(self) -> bool:
+        return bool(self.get_setting("vivo_x200_telephoto_enabled", True))
+
+    def _same_lens(self, a: Optional[AuxLens], b: Optional[AuxLens]) -> bool:
+        if a is None and b is None:
+            return True
+        if a is None or b is None:
+            return False
+        return a.camera_id == b.camera_id and a.is_physical == b.is_physical
+
+    def _read_session_is_front(self, session) -> bool:
+        if session is None:
+            return bool(self.is_front_active)
+        try:
+            return bool(session.isFrontface())
+        except Exception:
+            try:
+                return bool(get_private_field(session, "isFrontface"))
+            except Exception:
+                return bool(self.is_front_active)
+
+    def _is_lifecycle_destroyed(self, session) -> bool:
+        try:
+            lifecycle = get_private_field(session, "lifecycle")
+            if lifecycle is None:
+                return False
+            lc = lifecycle.getLifecycle()
+            if lc is None:
+                return False
+            state = None
+            for getter in ("getState", "getCurrentState"):
+                fn = getattr(lc, getter, None)
+                if fn is not None:
+                    try:
+                        state = fn()
+                        if state is not None:
+                            break
+                    except Exception:
+                        pass
+            if state is not None and str(state.name()) == "DESTROYED":
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _get_build_strings(self) -> Tuple[str, str]:
+        try:
+            manuf = str(_static_field("android.os.Build", "MANUFACTURER", "") or "")
+            model = str(_static_field("android.os.Build", "MODEL", "") or "")
+            return (manuf, model)
+        except Exception:
+            return ("", "")
+
+    def _get_camera_manager(self):
+        try:
+            ctx = _static_field(
+                "org.telegram.messenger.ApplicationLoader", "applicationContext"
+            )
+            if ctx is None:
+                return None
+            return ctx.getSystemService("camera")
+        except Exception:
+            return None
+
+    def _half_fov_tangent(self, chars, char_keys: Dict[str, Any]) -> float:
+        try:
+            focal_arr = chars.get(char_keys["LENS_INFO_AVAILABLE_FOCAL_LENGTHS"])
+            phys_size = chars.get(char_keys["SENSOR_INFO_PHYSICAL_SIZE"])
+            active_arr = chars.get(char_keys["SENSOR_INFO_ACTIVE_ARRAY_SIZE"])
+            pixel_arr = chars.get(char_keys["SENSOR_INFO_PIXEL_ARRAY_SIZE"])
+            orientation = chars.get(char_keys["SENSOR_ORIENTATION"])
+
+            if focal_arr is None or len(focal_arr) == 0 or phys_size is None:
+                return 0.0
+            focal_len = float(focal_arr[0])
+            if focal_len <= 0.0:
+                return 0.0
+
+            is_rotated = orientation is not None and (int(orientation) % 180 == 90)
+            sensor_len = float(phys_size.getHeight() if is_rotated else phys_size.getWidth())
+            if sensor_len <= 0.0:
+                return 0.0
+
+            crop_factor = 1.0
+            if active_arr is not None and pixel_arr is not None:
+                active_len = float(
+                    active_arr.height() if is_rotated else active_arr.width()
+                )
+                pixel_len = float(
+                    pixel_arr.getHeight() if is_rotated else pixel_arr.getWidth()
+                )
+                if active_len > 0.0 and pixel_len > 0.0:
+                    ratio = active_len / pixel_len
+                    # Guard against OEM pixel-binning unit mismatch.
+                    if 0.70 <= ratio <= 1.05:
+                        crop_factor = ratio
+
+            return (sensor_len * crop_factor) / (2.0 * focal_len)
+        except Exception:
+            return 0.0
+
+    def _get_surface_texture_sizes(
+        self, chars, char_keys: Dict[str, Any], surface_texture_jcls
+    ) -> Set[Tuple[int, int]]:
+        result: Set[Tuple[int, int]] = set()
+        if chars is None or surface_texture_jcls is None:
+            return result
+        try:
+            smap = chars.get(char_keys["SCALER_STREAM_CONFIGURATION_MAP"])
+            if smap is not None:
+                sizes = smap.getOutputSizes(surface_texture_jcls)
+                if sizes is not None:
+                    for sz in sizes:
+                        w = int(sz.getWidth())
+                        h = int(sz.getHeight())
+                        if w > 0 and h > 0:
+                            result.add((w, h))
+        except Exception:
+            pass
+        return result
+
+    def _sensor_megapixels(self, chars, char_keys: Dict[str, Any], surface_texture_jcls) -> float:
+        try:
+            pixel_arr = chars.get(char_keys["SENSOR_INFO_PIXEL_ARRAY_SIZE"])
+            if pixel_arr is not None:
+                w = int(pixel_arr.getWidth())
+                h = int(pixel_arr.getHeight())
+                if w > 0 and h > 0:
+                    return (w * h) / 1_000_000.0
+        except Exception:
+            pass
+        try:
+            smap = chars.get(char_keys["SCALER_STREAM_CONFIGURATION_MAP"])
+            if smap is not None and surface_texture_jcls is not None:
+                sizes = smap.getOutputSizes(surface_texture_jcls)
+                if sizes is not None:
+                    best = 0
+                    for sz in sizes:
+                        area = int(sz.getWidth()) * int(sz.getHeight())
+                        if area > best:
+                            best = area
+                    if best > 0:
+                        return best / 1_000_000.0
+        except Exception:
+            pass
+        return 0.0
+
+    def _is_sensor_viable(
+        self,
+        chars,
+        char_keys: Dict[str, Any],
+        surface_texture_jcls,
+        require_high_mp: bool,
+    ) -> Tuple[bool, float, str]:
+        try:
+            facing = chars.get(char_keys["LENS_FACING"])
+            if facing is None or int(facing) != _LENS_FACING_BACK:
+                return (False, 0.0, f"facing={facing}")
+        except Exception:
+            return (False, 0.0, "facing=err")
+
+        try:
+            caps = chars.get(char_keys["REQUEST_AVAILABLE_CAPABILITIES"])
+            if caps is not None:
+                cap_list = [int(c) for c in caps]
+                if _REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE not in cap_list:
+                    return (False, 0.0, "not_backward_compatible")
+        except Exception:
+            pass
+
+        try:
+            smap = chars.get(char_keys["SCALER_STREAM_CONFIGURATION_MAP"])
+            if smap is not None and surface_texture_jcls is not None:
+                sizes = smap.getOutputSizes(surface_texture_jcls)
+                if sizes is None or len(sizes) == 0:
+                    return (False, 0.0, "no_surface_texture_sizes")
+        except Exception:
+            pass
+
+        mp = self._sensor_megapixels(chars, char_keys, surface_texture_jcls)
+        if require_high_mp and mp > 0.0 and mp < 3.0:
+            return (False, mp, f"low_mp={mp:.1f}")
+
+        return (True, mp, "ok")
+
+    def _get_focal_mm(self, chars, char_keys: Dict[str, Any]) -> float:
+        try:
+            arr = chars.get(char_keys["LENS_INFO_AVAILABLE_FOCAL_LENGTHS"])
+            if arr is not None and len(arr) > 0:
+                return float(arr[0])
+        except Exception:
+            pass
+        return 0.0
+
+    def _get_max_hw_zoom(self, chars, char_keys: Dict[str, Any]) -> float:
+        if chars is None:
+            return 1.0
+        if self.sdk_int >= 30 and char_keys.get("CONTROL_ZOOM_RATIO_RANGE") is not None:
+            try:
+                z_range = chars.get(char_keys["CONTROL_ZOOM_RATIO_RANGE"])
+                if z_range is not None:
+                    upper = float(z_range.getUpper())
+                    if math.isfinite(upper) and upper >= 1.0:
+                        return upper
+            except Exception:
+                pass
+        if char_keys.get("SCALER_AVAILABLE_MAX_DIGITAL_ZOOM") is not None:
+            try:
+                max_dig = chars.get(char_keys["SCALER_AVAILABLE_MAX_DIGITAL_ZOOM"])
+                if max_dig is not None:
+                    val = float(max_dig)
+                    if math.isfinite(val) and val >= 1.0:
+                        return val
+            except Exception:
+                pass
+        return 1.0
+
+    def _clamp_main_hw_zoom(self, req_zoom: float, cam=None) -> float:
+        min_hw = max(0.35, float(self.logical_min_zoom))
+        max_hw = max(1.0, float(self.logical_max_zoom))
+        try:
+            z_live = (
+                cam.getCameraInfo().getZoomState()
+                if cam is not None
+                else self.active_zoom_livedata
+            )
+            if z_live is not None:
+                z_state = z_live.getValue()
+                if z_state is not None:
+                    live_min = float(z_state.getMinZoomRatio())
+                    live_max = float(z_state.getMaxZoomRatio())
+                    if math.isfinite(live_min) and live_min > 0.0:
+                        min_hw = live_min
+                    if math.isfinite(live_max) and live_max >= min_hw:
+                        max_hw = live_max
+        except Exception:
+            pass
+        return max(min_hw, min(max_hw, float(req_zoom)))
+
+    def _get_standalone_hw_zoom_limit(self, lens: AuxLens, cam=None) -> float:
+        try:
+            z_live = (
+                cam.getCameraInfo().getZoomState()
+                if cam is not None
+                else self.active_zoom_livedata
+            )
+            if z_live is not None:
+                z_state = z_live.getValue()
+                if z_state is not None:
+                    live_max = float(z_state.getMaxZoomRatio())
+                    if math.isfinite(live_max) and live_max >= 1.0:
+                        return live_max
+        except Exception:
+            pass
+        return max(1.0, float(lens.max_hw_zoom))
+
+    def _compute_standalone_zoom_split(
+        self, req_zoom: float, lens: AuxLens, cam=None
+    ) -> Tuple[float, float]:
+        opt = max(0.2, float(lens.optical_ratio))
+        desired_hw = max(1.0, float(req_zoom) / opt)
+        max_hw = self._get_standalone_hw_zoom_limit(lens, cam=cam)
+        applied_hw = max(1.0, min(desired_hw, max_hw))
+        overflow_crop = max(1.0, min(12.0, desired_hw / applied_hw))
+        return (applied_hw, overflow_crop)
+
+    def discover_rear_lenses(self, provider=None):
+        CameraCharacteristics = find_class("android.hardware.camera2.CameraCharacteristics")
+        char_keys = _get_characteristic_keys(CameraCharacteristics)
+        surface_texture_jcls = _to_java_class("android.graphics.SurfaceTexture")
+        sdk_raw = _static_field("android.os.Build$VERSION", "SDK_INT", 30)
+        try:
+            sdk_int = int(sdk_raw)
+        except Exception:
+            sdk_int = 30
+        self.sdk_int = sdk_int
+        manufacturer, model = self._get_build_strings()
+
+        manager = self._get_camera_manager()
+        self.valid_back_ids = set()
+        self.front_or_invalid_ids = set()
+        self.physical_ids = set()
+        self.physical_surface_sizes = {}
+        self.provider_back_ids = set()
+        self.aux_lenses = []
+        diag = [
+            f"Device: {manufacturer} {model} (SDK {sdk_int})",
+            f"Plugin: v{__version__}, auto_detect={bool(self.get_setting('auto_detect_lenses', True))}",
+        ]
+
+        if manager is None or char_keys.get("LENS_FACING") is None:
+            diag.append("CameraManager unavailable")
+            self.diagnostics_lines = diag
+            self.discovery_done_with_provider = False
+            return
+
+        logical_back_id = None
+
+        if provider is not None and self._ensure_c2_from():
+            try:
+                back_sel = self.default_back_selector
+                if back_sel is not None:
+                    cam_info = provider.getCameraInfo(back_sel)
+                    if cam_info is not None:
+                        logical_back_id = self._c2_camera_id_from_info(cam_info)
+            except Exception as e:
+                diag.append(f"DEFAULT_BACK_CAMERA id lookup failed: {e}")
+
+            try:
+                avail = provider.getAvailableCameraInfos()
+                if avail is not None:
+                    infos = _java_collection_to_list(avail)
+                    first_info_err = None
+                    for info in infos:
+                        try:
+                            cid = self._c2_camera_id_from_info(info)
+                            if cid is None:
+                                continue
+                            facing = int(info.getLensFacing())
+                            if facing == _LENS_FACING_BACK:
+                                self.provider_back_ids.add(cid)
+                            else:
+                                self.front_or_invalid_ids.add(cid)
+                        except Exception as e:
+                            if first_info_err is None:
+                                first_info_err = f"{type(e).__name__}: {e}"
+
+                    summary = (
+                        f"CameraInfos: count={len(infos)}, "
+                        f"backIds={sorted(self.provider_back_ids)}"
+                    )
+                    if first_info_err:
+                        summary += f", err={first_info_err}"
+                    diag.append(summary)
+                else:
+                    diag.append("CameraInfos: None")
+            except Exception as e:
+                diag.append(f"getAvailableCameraInfos failed: {e}")
+
+        # Scan all logical Camera2 IDs and strictly exclude non-back cameras.
+        camera_ids: List[str] = []
+        try:
+            raw_ids = manager.getCameraIdList()
+            if raw_ids is not None:
+                camera_ids = [str(cid) for cid in raw_ids]
+        except Exception as e:
+            diag.append(f"getCameraIdList failed: {e}")
+
+        chars_cache: Dict[str, Any] = {}
+        for cid in camera_ids:
+            try:
+                ch = manager.getCameraCharacteristics(cid)
+                chars_cache[cid] = ch
+                facing = ch.get(char_keys["LENS_FACING"])
+                if facing is not None and int(facing) == _LENS_FACING_BACK:
+                    self.valid_back_ids.add(cid)
+                    if logical_back_id is None:
+                        logical_back_id = cid
+                else:
+                    self.front_or_invalid_ids.add(cid)
+                diag.append(
+                    f"Logical id={cid}: facing={facing}, focal={self._get_focal_mm(ch, char_keys):.2f}mm, "
+                    f"mp={self._sensor_megapixels(ch, char_keys, surface_texture_jcls):.1f}MP, "
+                    f"hwMax={self._get_max_hw_zoom(ch, char_keys):.1f}x, "
+                    f"inProvider={cid in self.provider_back_ids}"
+                )
+            except Exception as e:
+                self.front_or_invalid_ids.add(cid)
+                diag.append(f"Logical id={cid}: error={e}")
+
+        self.logical_back_id = logical_back_id
+        logical_chars = chars_cache.get(logical_back_id) if logical_back_id else None
+        if logical_back_id and logical_chars is None:
+            try:
+                logical_chars = manager.getCameraCharacteristics(logical_back_id)
+                chars_cache[logical_back_id] = logical_chars
+            except Exception:
+                logical_chars = None
+
+        # Read logical back zoom ratio range (SDK >= 30, fallback to max digital zoom).
+        logical_min = 1.0
+        logical_max = 10.0
+        if logical_chars is not None:
+            if sdk_int >= 30 and char_keys.get("CONTROL_ZOOM_RATIO_RANGE") is not None:
+                try:
+                    z_range = logical_chars.get(char_keys["CONTROL_ZOOM_RATIO_RANGE"])
+                    if z_range is not None:
+                        logical_min = max(0.35, min(1.0, float(z_range.getLower())))
+                        logical_max = max(2.0, float(z_range.getUpper()))
+                except Exception:
+                    pass
+            else:
+                logical_max = max(2.0, self._get_max_hw_zoom(logical_chars, char_keys))
+        self.logical_min_zoom = logical_min
+        self.logical_max_zoom = logical_max
+        diag.append(f"Logical back id={logical_back_id}, zoomRange=[{logical_min:.2f}..{logical_max:.2f}]")
+
+        # Read physical sub-camera IDs of logical back camera (SDK >= 28).
+        if logical_chars is not None and sdk_int >= 28:
+            try:
+                phys_set = logical_chars.getPhysicalCameraIds()
+                if phys_set is not None:
+                    for pid_obj in phys_set.toArray():
+                        pid = str(pid_obj)
+                        try:
+                            pch = chars_cache.get(pid) or manager.getCameraCharacteristics(pid)
+                            chars_cache[pid] = pch
+                            pfacing = pch.get(char_keys["LENS_FACING"])
+                            if pfacing is not None and int(pfacing) == _LENS_FACING_BACK:
+                                self.physical_ids.add(pid)
+                                self.valid_back_ids.add(pid)
+                                st_sizes = self._get_surface_texture_sizes(
+                                    pch, char_keys, surface_texture_jcls
+                                )
+                                if st_sizes:
+                                    self.physical_surface_sizes[pid] = st_sizes
+                                diag.append(
+                                    f"Physical id={pid}: facing={pfacing}, "
+                                    f"focal={self._get_focal_mm(pch, char_keys):.2f}mm, "
+                                    f"mp={self._sensor_megapixels(pch, char_keys, surface_texture_jcls):.1f}MP, "
+                                    f"stSizes={len(st_sizes)}"
+                                )
+                            else:
+                                self.front_or_invalid_ids.add(pid)
+                                diag.append(f"Physical id={pid}: REJECTED facing={pfacing}")
+                        except Exception as e:
+                            self.front_or_invalid_ids.add(pid)
+                            diag.append(f"Physical id={pid}: error={e}")
+            except Exception as e:
+                diag.append(f"getPhysicalCameraIds failed: {e}")
+
+        # Build manual or auto lens list.
+        auto_detect = bool(self.get_setting("auto_detect_lenses", True))
+        if auto_detect:
+            self._build_auto_lenses(
+                chars_cache,
+                logical_back_id,
+                logical_chars,
+                char_keys,
+                surface_texture_jcls,
+                diag,
+            )
+        else:
+            self._build_manual_lenses(
+                chars_cache,
+                char_keys,
+                surface_texture_jcls,
+                diag,
+            )
+
+        self.diagnostics_lines = diag
+        self.discovery_done = True
+        self.discovery_done_with_provider = provider is not None
+
+        self.logger.info(
+            "Lenses configured: "
+            + (
+                ", ".join(l.describe() for l in self.aux_lenses)
+                if self.aux_lenses
+                else "none (default back camera only)"
+            )
+        )
+
+    def _build_auto_lenses(
+        self,
+        chars_cache: Dict[str, Any],
+        logical_back_id: Optional[str],
+        logical_chars: Any,
+        CameraCharacteristics,
+        SurfaceTextureClass,
+        diag: List[str],
+    ):
+        ref_tangent = (
+            self._half_fov_tangent(logical_chars, CameraCharacteristics)
+            if logical_chars is not None
+            else 0.0
+        )
+        candidates: List[Dict[str, Any]] = []
+
+        # Collect physical candidates
+        for pid in sorted(self.physical_ids):
+            ch = chars_cache.get(pid)
+            if ch is None:
+                continue
+            ok, mp, reason = self._is_sensor_viable(
+                ch, CameraCharacteristics, SurfaceTextureClass, require_high_mp=True
+            )
+            tang = self._half_fov_tangent(ch, CameraCharacteristics)
+            focal = self._get_focal_mm(ch, CameraCharacteristics)
+            if not ok or tang <= 0.0:
+                diag.append(f"Physical id={pid}: skipped ({reason}, tang={tang:.4f})")
+                continue
+            raw_ratio = (ref_tangent / tang) if ref_tangent > 0.0 else 0.0
+            candidates.append(
+                {
+                    "id": pid,
+                    "is_physical": True,
+                    "tangent": tang,
+                    "raw_ratio": raw_ratio,
+                    "focal": focal,
+                    "mp": mp,
+                    "max_hw_zoom": 1.0,
+                }
+            )
+            diag.append(
+                f"Physical id={pid}: viable focal={focal:.2f}mm mp={mp:.1f} rawRatio={raw_ratio:.2f}x"
+            )
+
+        # Normalize ratios if no physical candidate sits near 1.0x
+        phys_cands = [c for c in candidates if c["is_physical"]]
+        if len(phys_cands) >= 2 and ref_tangent > 0.0:
+            has_main = any(0.88 <= c["raw_ratio"] <= 1.15 for c in phys_cands)
+            if not has_main and self.logical_min_zoom < 0.92:
+                widest_raw = min(c["raw_ratio"] for c in phys_cands if c["raw_ratio"] > 0.0)
+                if widest_raw > 0.0:
+                    scale = self.logical_min_zoom / widest_raw
+                    main_scaled = min(
+                        (c["raw_ratio"] * scale for c in phys_cands),
+                        key=lambda r: abs(math.log(max(0.05, r))),
+                    )
+                    if main_scaled > 0.0 and 0.85 <= main_scaled <= 1.18:
+                        for c in candidates:
+                            c["raw_ratio"] = c["raw_ratio"] * scale / main_scaled
+                        ref_tangent = ref_tangent * scale / main_scaled
+                        diag.append(f"Normalized physical ratios using minZoom={self.logical_min_zoom:.2f}")
+
+        # Collect standalone back camera candidates (excluding logical_back_id itself)
+        for cid in sorted(self.valid_back_ids):
+            if cid == logical_back_id or cid in self.physical_ids:
+                continue
+            ch = chars_cache.get(cid)
+            if ch is None:
+                continue
+            if not self._selector_filter_hooked:
+                diag.append(f"Standalone id={cid}: skipped (SelectorFilter hook unavailable)")
+                continue
+            if cid not in self.provider_back_ids:
+                diag.append(f"Standalone id={cid}: skipped (not exposed by CameraProvider yet)")
+                continue
+            ok, mp, reason = self._is_sensor_viable(
+                ch, CameraCharacteristics, SurfaceTextureClass, require_high_mp=True
+            )
+            tang = self._half_fov_tangent(ch, CameraCharacteristics)
+            focal = self._get_focal_mm(ch, CameraCharacteristics)
+            max_hw = self._get_max_hw_zoom(ch, CameraCharacteristics)
+            if not ok or tang <= 0.0:
+                diag.append(f"Standalone id={cid}: skipped ({reason}, tang={tang:.4f})")
+                continue
+            raw_ratio = (ref_tangent / tang) if ref_tangent > 0.0 else 0.0
+            candidates.append(
+                {
+                    "id": cid,
+                    "is_physical": False,
+                    "tangent": tang,
+                    "raw_ratio": raw_ratio,
+                    "focal": focal,
+                    "mp": mp,
+                    "max_hw_zoom": max_hw,
+                }
+            )
+            diag.append(
+                f"Standalone id={cid}: viable focal={focal:.2f}mm mp={mp:.1f} "
+                f"hwMax={max_hw:.1f}x rawRatio={raw_ratio:.2f}x"
+            )
+
+        # Deduplicate lenses with optical ratio within 8% (prefer physical, then higher MP).
+        deduped: List[Dict[str, Any]] = []
+        candidates.sort(
+            key=lambda c: (0 if c["is_physical"] else 1, -c["mp"], c["id"])
+        )
+        for c in candidates:
+            ratio = c["raw_ratio"]
+            if ratio <= 0.1 or ratio > 25.0:
+                continue
+            is_dup = False
+            for existing in deduped:
+                if abs(existing["raw_ratio"] - ratio) / max(0.1, existing["raw_ratio"]) < 0.08:
+                    is_dup = True
+                    break
+            if not is_dup:
+                deduped.append(c)
+
+        selected_uw: Optional[AuxLens] = None
+        selected_teles: List[AuxLens] = []
+
+        for c in deduped:
+            opt = float(c["raw_ratio"])
+            cid = str(c["id"])
+            if opt >= 1.45:
+                # Hysteresis window sits strictly above opt (down=opt, sw=opt+hyst)
+                # so both upward and downward transitions match FOV 1:1 with zero dead zone.
+                hyst = max(0.15, round(opt * 0.04, 2))
+                sw = round(max(1.4, opt + hyst), 2)
+                down = round(max(1.08, opt), 2)
+                selected_teles.append(
+                    AuxLens(
+                        camera_id=cid,
+                        is_physical=c["is_physical"],
+                        kind="tele",
+                        optical_ratio=round(opt, 3),
+                        switch_ratio=sw,
+                        down_ratio=down,
+                        focal_mm=c["focal"],
+                        megapixels=c["mp"],
+                        max_hw_zoom=c["max_hw_zoom"],
+                    )
+                )
+            elif opt < 0.88:
+                uw = AuxLens(
+                    camera_id=cid,
+                    is_physical=c["is_physical"],
+                    kind="ultrawide",
+                    optical_ratio=round(opt, 3),
+                    switch_ratio=0.92,
+                    down_ratio=0.98,
+                    focal_mm=c["focal"],
+                    megapixels=c["mp"],
+                    max_hw_zoom=c["max_hw_zoom"],
+                )
+                if selected_uw is None or uw.optical_ratio < selected_uw.optical_ratio:
+                    selected_uw = uw
+
+        # Ultrawide handling: prefer native logical zoom unless an aux UW is meaningfully wider (>= 0.12x).
+        if selected_uw is not None and (
+            self.logical_min_zoom >= 0.92
+            or selected_uw.optical_ratio < self.logical_min_zoom - 0.12
+        ):
+            if self.logical_min_zoom < 0.92:
+                selected_uw.switch_ratio = round(max(0.45, self.logical_min_zoom - 0.02), 2)
+                selected_uw.down_ratio = round(min(0.98, self.logical_min_zoom + 0.04), 2)
+            self.detected_min_zoom = round(max(0.4, selected_uw.optical_ratio), 2)
+            self.aux_lenses.append(selected_uw)
+        elif self.logical_min_zoom < 0.92:
+            self.detected_min_zoom = round(max(0.4, self.logical_min_zoom), 2)
+        else:
+            self.detected_min_zoom = 1.0
+
+        selected_teles.sort(key=lambda l: l.switch_ratio)
+        self.aux_lenses.extend(selected_teles)
+        diag.append(f"Selected min_zoom={self.detected_min_zoom:.2f}x")
+        for l in self.aux_lenses:
+            diag.append("ACTIVE: " + l.describe())
+
+    def _validate_manual_id(
+        self,
+        cam_id: str,
+        chars_cache: Dict[str, Any],
+        CameraCharacteristics,
+        SurfaceTextureClass,
+        diag: List[str],
+    ) -> Optional[Tuple[bool, float, float, float]]:
+        cid = str(cam_id).strip()
+        if not cid:
+            return None
+        if cid in self.front_or_invalid_ids:
+            msg = f"Manual id={cid} REJECTED (not a back camera!)"
+            self.logger.warning(msg)
+            diag.append(msg)
+            return None
+        if cid not in self.valid_back_ids:
+            msg = f"Manual id={cid} REJECTED (not found as rear camera on this device)"
+            self.logger.warning(msg)
+            diag.append(msg)
+            return None
+        ch = chars_cache.get(cid)
+        if ch is not None:
+            ok, mp, reason = self._is_sensor_viable(
+                ch, CameraCharacteristics, SurfaceTextureClass, require_high_mp=False
+            )
+            if not ok:
+                msg = f"Manual id={cid} REJECTED ({reason})"
+                self.logger.warning(msg)
+                diag.append(msg)
+                return None
+            focal = self._get_focal_mm(ch, CameraCharacteristics)
+            max_hw = self._get_max_hw_zoom(ch, CameraCharacteristics)
+        else:
+            mp = 0.0
+            focal = 0.0
+            max_hw = 1.0
+
+        if cid in self.physical_ids:
+            return (True, focal, mp, 1.0)
+        if not self._selector_filter_hooked:
+            diag.append(f"Manual standalone id={cid}: SelectorFilter hook unavailable")
+            return None
+        if cid not in self.provider_back_ids:
+            diag.append(f"Manual standalone id={cid}: waiting for CameraProvider")
+            return None
+        return (False, focal, mp, max_hw)
+
+    def _build_manual_lenses(
+        self,
+        chars_cache: Dict[str, Any],
+        CameraCharacteristics,
+        SurfaceTextureClass,
+        diag: List[str],
+    ):
+        tele_id = str(self.get_setting("vivo_x200_target_id", "3")).strip()
+        tele_zoom = _parse_float(self.get_setting("vivo_x200_tele_zoom", "3.89"), 3.89, 1.4, 20.0)
+        tele_fov = _parse_float(self.get_setting("vivo_x200_tele_base_fov", "3.74"), 3.74, 1.3, 20.0)
+
+        teles: List[AuxLens] = []
+        v1 = self._validate_manual_id(
+            tele_id, chars_cache, CameraCharacteristics, SurfaceTextureClass, diag
+        )
+        if v1 is not None:
+            is_phys, focal, mp, max_hw = v1
+            down = round(max(1.08, min(tele_zoom - 0.10, tele_fov)), 2)
+            teles.append(
+                AuxLens(
+                    camera_id=tele_id,
+                    is_physical=is_phys,
+                    kind="tele",
+                    optical_ratio=tele_fov,
+                    switch_ratio=tele_zoom,
+                    down_ratio=down,
+                    focal_mm=focal,
+                    megapixels=mp,
+                    max_hw_zoom=max_hw,
+                )
+            )
+
+        # Optional secondary telephoto: "ID:switch:optical"
+        tele2_spec = _parse_lens_spec(self.get_setting("manual_tele2_spec", ""))
+        if tele2_spec is not None:
+            cid2, sw2, opt2 = tele2_spec
+            if cid2 != tele_id:
+                v2 = self._validate_manual_id(
+                    cid2, chars_cache, CameraCharacteristics, SurfaceTextureClass, diag
+                )
+                if v2 is not None:
+                    is_phys, focal, mp, max_hw = v2
+                    sw_val = max(1.4, min(25.0, sw2 if sw2 is not None else 5.0))
+                    opt_val = max(1.3, min(25.0, opt2 if opt2 is not None else sw_val))
+                    down = round(max(1.08, min(sw_val - 0.10, opt_val)), 2)
+                    teles.append(
+                        AuxLens(
+                            camera_id=cid2,
+                            is_physical=is_phys,
+                            kind="tele",
+                            optical_ratio=opt_val,
+                            switch_ratio=sw_val,
+                            down_ratio=down,
+                            focal_mm=focal,
+                            megapixels=mp,
+                            max_hw_zoom=max_hw,
+                        )
+                    )
+
+        # Optional ultrawide: either float min zoom ("0.67") or "ID:optical" ("2:0.6")
+        raw_uw = str(self.get_setting("manual_uw_spec", "")).strip()
+        min_z = self.logical_min_zoom if self.logical_min_zoom < 0.95 else 1.0
+        if raw_uw:
+            if ":" in raw_uw:
+                uw_spec = _parse_lens_spec(raw_uw)
+                if uw_spec is not None:
+                    uw_id, _sw, uw_opt = uw_spec
+                    opt_val = max(0.35, min(0.88, uw_opt if uw_opt is not None else 0.6))
+                    vuw = self._validate_manual_id(
+                        uw_id, chars_cache, CameraCharacteristics, SurfaceTextureClass, diag
+                    )
+                    if vuw is not None:
+                        is_phys, focal, mp, max_hw = vuw
+                        self.aux_lenses.append(
+                            AuxLens(
+                                camera_id=uw_id,
+                                is_physical=is_phys,
+                                kind="ultrawide",
+                                optical_ratio=opt_val,
+                                switch_ratio=0.92,
+                                down_ratio=0.98,
+                                focal_mm=focal,
+                                megapixels=mp,
+                                max_hw_zoom=max_hw,
+                            )
+                        )
+                        min_z = opt_val
+            else:
+                min_z = _parse_float(raw_uw, min_z, 0.35, 1.0)
+
+        self.detected_min_zoom = round(max(0.35, min(1.0, min_z)), 2)
+        teles.sort(key=lambda l: l.switch_ratio)
+        self.aux_lenses.extend(teles)
+        diag.append(f"Manual min_zoom={self.detected_min_zoom:.2f}x")
+        for l in self.aux_lenses:
+            diag.append("MANUAL: " + l.describe())
+
+    def get_min_back_zoom(self) -> float:
+        return self.detected_min_zoom
+
+    def get_max_zoom(self) -> float:
+        configured = _parse_float(
+            self.get_setting("vivo_x200_max_zoom", "10.0"), 10.0, 5.0, 30.0
+        )
+        if self.discovery_done_with_provider and self.get_primary_tele_lens() is None:
+            return max(1.0, min(configured, float(self.logical_max_zoom)))
+        return configured
+
+    def get_primary_tele_lens(self) -> Optional[AuxLens]:
+        for lens in self.aux_lenses:
+            if lens.kind == "tele" and self._is_lens_usable(lens):
+                return lens
+        return None
+
+    def choose_aux_lens(
+        self, req_zoom: float, current: Optional[AuxLens] = None
+    ) -> Optional[AuxLens]:
+        teles = [
+            l for l in self.aux_lenses if l.kind == "tele" and self._is_lens_usable(l)
+        ]
+        teles.sort(key=lambda l: l.switch_ratio, reverse=True)
+
+        for lens in teles:
+            if current is not None and current.camera_id == lens.camera_id:
+                if req_zoom > lens.down_ratio:
+                    return lens
+            elif req_zoom >= lens.switch_ratio:
+                return lens
+
+        for lens in self.aux_lenses:
+            if lens.kind == "ultrawide" and self._is_lens_usable(lens):
+                if current is not None and current.camera_id == lens.camera_id:
+                    if req_zoom < lens.down_ratio:
+                        return lens
+                elif req_zoom <= lens.switch_ratio:
+                    return lens
+
+        return None
+
+    def _compute_target_crop(self) -> float:
+        if self.bound_aux_lens is None:
+            return 1.0
+        req_zoom = float(self.current_zoom_ratio)
+        if not self.bound_aux_lens.is_physical:
+            # Standalone modules use ISP zoom up to max_hw_zoom; OpenGL handles overflow.
+            _, overflow_crop = self._compute_standalone_zoom_split(
+                req_zoom, self.bound_aux_lens
+            )
+            return overflow_crop
+        base_fov = max(0.2, float(self.bound_aux_lens.optical_ratio))
+        return max(1.0, min(12.0, req_zoom / base_fov))
+
+    def reset_zoom_state(
+        self, is_front: bool = False, force_main_on_back: bool = False
+    ):
+        self.injecting_physical_id = None
+        self.injecting_standalone_id = None
+        self.is_switching_lens = False
+        self.rebind_in_progress = False
+        self.is_internal_rebind = False
+        self.last_smooth_ts = time.monotonic()
+
+        if (
+            not is_front
+            and not force_main_on_back
+            and self.is_plugin_enabled()
+            and bool(self.get_setting("vivo_x200_start_on_tele", False))
+        ):
+            self.initial_tele_start_pending = True
+            self.tele_start_guard_until = time.monotonic() + 1.5
+            first_tele = self.get_primary_tele_lens()
+            if first_tele is not None:
+                self.desired_aux_lens = first_tele
+                self.bound_aux_lens = None
+                self.current_zoom_ratio = max(
+                    first_tele.switch_ratio, first_tele.optical_ratio
+                )
+                if first_tele.is_physical:
+                    self.smoothed_crop = max(
+                        1.0, self.current_zoom_ratio / max(0.2, first_tele.optical_ratio)
+                    )
+                else:
+                    _, overflow = self._compute_standalone_zoom_split(
+                        self.current_zoom_ratio, first_tele
+                    )
+                    self.smoothed_crop = overflow
+                return
+        else:
+            self.initial_tele_start_pending = False
+            self.tele_start_guard_until = 0.0
+
+        self.desired_aux_lens = None
+        self.bound_aux_lens = None
+        self.current_zoom_ratio = 1.0
+        self.smoothed_crop = 1.0
+
+    def trigger_rebind(self, session):
+        if session is None or self.is_front_active or not self.is_plugin_enabled():
+            return
+        self._ensure_session_methods(session)
+        if self._same_lens(self.bound_aux_lens, self.desired_aux_lens):
+            return
+        if self.rebind_camera_method is None:
+            self.logger.error("Cannot rebind: CameraXSession.rebindCamera method not found")
+            self._trace("trigger_rebind FAILED: rebindCamera method is None")
+            return
+
+        gen = self.rebind_generation
+        elapsed = time.monotonic() - self.last_rebind_time
+        if elapsed < self.REBIND_COOLDOWN_SEC:
+            if not self.cooldown_timer_scheduled:
+                self.cooldown_timer_scheduled = True
+                delay_ms = max(20, int((self.REBIND_COOLDOWN_SEC - elapsed) * 1000) + 15)
+
+                def _delayed_check():
+                    self.cooldown_timer_scheduled = False
+                    if (
+                        gen != self.rebind_generation
+                        or self.is_front_active
+                        or not self.is_plugin_enabled()
+                        or self.active_session is None
+                        or not _same_java_obj(session, self.active_session)
+                    ):
+                        return
+                    if not self._same_lens(self.bound_aux_lens, self.desired_aux_lens):
+                        self.trigger_rebind(session)
+
+                run_on_ui_thread(_delayed_check, delay_ms)
+            return
+
+        def _execute_rebind():
+            try:
+                if (
+                    gen != self.rebind_generation
+                    or self.active_session is None
+                    or not _same_java_obj(session, self.active_session)
+                    or self.is_front_active
+                    or not self.is_plugin_enabled()
+                    or self._same_lens(self.bound_aux_lens, self.desired_aux_lens)
+                ):
+                    return
+
+                # Never rebind if CameraXSession itself is currently on the front camera.
+                if self._read_session_is_front(session):
+                    return
+
+                if get_private_field(session, "provider") is None:
+                    return
+                if bool(get_private_field(session, "isBinding")):
+                    return
+
+                if self._is_lifecycle_destroyed(session):
+                    return
+
+                self.is_internal_rebind = True
+                self.last_rebind_time = time.monotonic()
+                self.hook_counts["rebind_invoke"] = (
+                    self.hook_counts.get("rebind_invoke", 0) + 1
+                )
+                target_id = self.desired_aux_lens.camera_id if self.desired_aux_lens else None
+                self._trace(f"rebindCamera.invoke -> desired={target_id}")
+                # Direct rebindCamera() call — NEVER flips isFrontface and NEVER calls switchCamera().
+                _invoke_method(self.rebind_camera_method, session)
+            except Exception as e:
+                self.logger.error(f"Direct rebindCamera failed: {e}")
+                self._trace(f"rebindCamera.invoke ERROR: {e}")
+            finally:
+                self.is_internal_rebind = False
+                self.rebind_in_progress = False
+
+        if not self.rebind_in_progress:
+            self.rebind_in_progress = True
+            run_on_ui_thread(_execute_rebind)
+
+    def _clear_concurrent_cache(self):
+        if self.CameraXSessionClass is not None:
+            try:
+                set_static_private_field(
+                    self.CameraXSessionClass, "seamlessSwitchingAvailableCache", None
+                )
+            except Exception:
+                pass
+
+    def _clear_stabilization_cache(self):
+        if self.CameraXSessionClass is not None:
+            try:
+                cache = get_static_private_field(
+                    self.CameraXSessionClass, "STABILIZATION_SUPPORT_CACHE"
+                )
+                if cache is not None and hasattr(cache, "clear"):
+                    cache.clear()
+            except Exception:
+                pass
+
+    def _hook_camera_state_observer(self, CameraXSession) -> bool:
+        """Dynamically locate and hook CameraXSession's CameraState observer lambda."""
+        hooked = False
+        matched_names: List[str] = []
+        hooked_names: List[str] = []
+        try:
+            jcls = _to_java_class(
+                "com.exteragram.messenger.camera.CameraXSession"
+            ) or _to_java_class(CameraXSession)
+            if jcls is None:
+                self._state_observer_status = "jcls_none"
+                return False
+            methods = jcls.getDeclaredMethods()
+            if methods is None:
+                self._state_observer_status = "no_declared_methods"
+                return False
+            seen_names: Set[str] = set()
+            for m in methods:
+                try:
+                    ptypes = m.getParameterTypes()
+                    if (
+                        ptypes is not None
+                        and len(ptypes) == 1
+                        and str(ptypes[0].getName()) == "androidx.camera.core.CameraState"
+                    ):
+                        mname = str(m.getName())
+                        if mname in seen_names:
+                            continue
+                        seen_names.add(mname)
+                        matched_names.append(mname)
+                        if (
+                            self._safe_hook(
+                                CameraXSession,
+                                "CameraXSession",
+                                mname,
+                                CameraStateErrorHook(self),
+                            )
+                            > 0
+                        ):
+                            hooked = True
+                            hooked_names.append(mname)
+                            self._trace(f"Hooked CameraState observer: {mname}")
+                except Exception:
+                    pass
+            if hooked:
+                self._state_observer_status = ",".join(hooked_names)
+            elif matched_names:
+                self._state_observer_status = "hook_0:" + ",".join(matched_names)
+            else:
+                self._state_observer_status = "no_match"
+        except Exception as e:
+            self._state_observer_status = f"ERR:{type(e).__name__}"
+            self._trace(f"CameraState observer discovery failed: {e}")
+        return hooked
+
+    def _hook_camera_selector_filters(self, CameraSelector) -> bool:
+        """Dynamically locate and hook CameraSelector filter/select methods (R8-safe)."""
+        hooked = False
+        matched_names: List[str] = []
+        hooked_names: List[str] = []
+        try:
+            jcls = _to_java_class(
+                "androidx.camera.core.CameraSelector"
+            ) or _to_java_class(CameraSelector)
+            if jcls is None:
+                self._selector_filter_status = "jcls_none"
+                return False
+            methods = jcls.getDeclaredMethods()
+            if methods is None:
+                self._selector_filter_status = "no_declared_methods"
+                return False
+            seen_names: Set[str] = set()
+            filter_hook = CameraSelectorFilterHook(self)
+            for m in methods:
+                try:
+                    # Skip static methods (Modifier.STATIC = 0x0008).
+                    if int(m.getModifiers()) & 0x0008:
+                        continue
+                    ptypes = m.getParameterTypes()
+                    if ptypes is None or len(ptypes) != 1:
+                        continue
+                    if str(ptypes[0].getName()) not in _COLLECTION_PARAM_TYPES:
+                        continue
+                    rtype = m.getReturnType()
+                    if rtype is None or str(rtype.getName()) in _IGNORED_SELECTOR_RETURN_TYPES:
+                        continue
+                    mname = str(m.getName())
+                    if mname in seen_names:
+                        continue
+                    seen_names.add(mname)
+                    matched_names.append(mname)
+                    if (
+                        self._safe_hook(
+                            CameraSelector,
+                            "CameraSelector",
+                            mname,
+                            filter_hook,
+                        )
+                        > 0
+                    ):
+                        hooked = True
+                        hooked_names.append(mname)
+                        self._trace(f"Hooked CameraSelector.{mname}")
+                except Exception:
+                    pass
+            if hooked:
+                self._selector_filter_status = ",".join(hooked_names)
+            elif matched_names:
+                self._selector_filter_status = "hook_0:" + ",".join(matched_names)
+            else:
+                self._selector_filter_status = "no_match"
+        except Exception as e:
+            self._selector_filter_status = f"ERR:{type(e).__name__}"
+            self._trace(f"CameraSelector filter discovery failed: {e}")
+        return hooked
+
+    def on_plugin_load(self):
+        InstantCameraViewBase = find_class(
+            "org.telegram.ui.Components.InstantCameraViewBase"
+        )
+        CameraXSession = find_class("com.exteragram.messenger.camera.CameraXSession")
+        CameraSelector = find_class("androidx.camera.core.CameraSelector")
+        ExteraConfig = find_class("com.exteragram.messenger.ExteraConfig")
+        UseCaseClass = find_class("androidx.camera.core.UseCase")
+        OutputConfigBuilder = find_class(
+            "androidx.camera.core.impl.AutoValue_SessionConfig_OutputConfig$Builder"
+        )
+        OutputConfigBuilderAlt = find_class(
+            "androidx.camera.core.impl.SessionConfig$OutputConfig$Builder"
+        )
+        CameraLensSwitcher = find_class("com.exteragram.messenger.camera.CameraLensSwitcher")
+        InstantCameraZoomSlider = find_class(
+            "com.exteragram.messenger.camera.InstantCameraZoomSlider"
+        )
+        SurfaceTextureClass = find_class("android.graphics.SurfaceTexture")
+
+        self.CameraXSessionClass = CameraXSession
+        self.CameraSelectorClass = CameraSelector
+        self.load_status = []
+        self.hook_audit = {}
+        self._state_observer_hooked = False
+        self._state_observer_status = "skipped"
+        self._selector_filter_hooked = False
+        self._selector_filter_status = "skipped"
+        if CameraSelector is not None:
+            self.default_back_selector = _static_field(
+                CameraSelector, "DEFAULT_BACK_CAMERA"
+            ) or _static_field(
+                "androidx.camera.core.CameraSelector", "DEFAULT_BACK_CAMERA"
+            )
+            self.default_front_selector = _static_field(
+                CameraSelector, "DEFAULT_FRONT_CAMERA"
+            ) or _static_field(
+                "androidx.camera.core.CameraSelector", "DEFAULT_FRONT_CAMERA"
+            )
+            self._selector_filter_hooked = self._hook_camera_selector_filters(
+                CameraSelector
+            )
+
+        if InstantCameraViewBase:
+            self._safe_hook(
+                InstantCameraViewBase,
+                "InstantCameraViewBase",
+                "isCamera2Enabled",
+                InstantCamera2GuardHook(self),
+            )
+
+        if CameraXSession:
+            self._clear_concurrent_cache()
+            self.rebind_camera_method = _resolve_method(
+                "com.exteragram.messenger.camera.CameraXSession", "rebindCamera"
+            ) or _resolve_method(CameraXSession, "rebindCamera")
+            self.bind_single_method = _resolve_method(
+                "com.exteragram.messenger.camera.CameraXSession", "bindSingleUseCases"
+            ) or _resolve_method(CameraXSession, "bindSingleUseCases")
+
+            for dual_method in (
+                "supportsConcurrentFrontBackPair",
+                "hasConcurrentFrontBackPair",
+                "isSeamlessSwitchingAvailable",
+                "isRoundDualAvailable",
+            ):
+                self._safe_hook(
+                    CameraXSession,
+                    "CameraXSession",
+                    dual_method,
+                    DisableDualCameraHook(self),
+                )
+
+            for method_name, hook in (
+                ("createSurfaceProvider", CreateSurfaceProviderHook(self)),
+                ("initCamera", InitCameraHook(self)),
+                ("switchCamera", SwitchCameraHook(self)),
+                ("sortRoundPreviewSizes", SortRoundPreviewSizesHook(self)),
+                ("bindSingleUseCases", BindSingleUseCasesHook(self)),
+                ("rebindCamera", RebindCameraHook(self)),
+                ("applyInitialZoom", ApplyInitialZoomHook(self)),
+                ("applyWideAngle", ApplyWideAngleHook(self)),
+                ("setZoomRatio", SetZoomRatioHook(self)),
+                ("getZoomRatio", GetZoomRatioHook(self)),
+                ("getLinearZoom", GetLinearZoomHook(self)),
+                ("getMinZoomRatio", GetMinZoomRatioHook(self)),
+                ("getMaxZoomRatio", GetMaxZoomRatioHook(self)),
+                ("focusToPoint", FocusToPointHook(self)),
+                ("closeCamera", CloseCameraHook(self)),
+            ):
+                self._safe_hook(CameraXSession, "CameraXSession", method_name, hook)
+
+            self._state_observer_hooked = self._hook_camera_state_observer(CameraXSession)
+
+        if ExteraConfig:
+            self._safe_hook(
+                ExteraConfig,
+                "ExteraConfig",
+                "getExtendedFramesPerSecond",
+                ExtendedFpsHook(self),
+            )
+
+        if UseCaseClass:
+            self._safe_hook(
+                UseCaseClass,
+                "UseCase",
+                "setPhysicalCameraId",
+                UseCasePhysicalIdHook(self),
+            )
+
+        if OutputConfigBuilder is not None:
+            self._safe_hook(
+                OutputConfigBuilder,
+                "OutputConfigBuilder",
+                "setPhysicalCameraId",
+                OutputConfigPhysicalIdHook(self),
+            )
+        elif OutputConfigBuilderAlt is not None:
+            self._safe_hook(
+                OutputConfigBuilderAlt,
+                "OutputConfigBuilderAlt",
+                "setPhysicalCameraId",
+                OutputConfigPhysicalIdHook(self),
+            )
+
+        if CameraLensSwitcher:
+            self._safe_hook(
+                CameraLensSwitcher,
+                "CameraLensSwitcher",
+                "bind",
+                LensSwitcherBindHook(self),
+            )
+            for method_name in ("onStuckCheck", "onActiveLensChanged"):
+                self._safe_hook(
+                    CameraLensSwitcher,
+                    "CameraLensSwitcher",
+                    method_name,
+                    LensSwitcherSuppressHook(self),
+                )
+
+        if InstantCameraZoomSlider:
+            self._safe_hook(
+                InstantCameraZoomSlider,
+                "InstantCameraZoomSlider",
+                "onCameraXZoomStateChanged",
+                ZoomStateCallbackHook(self),
+            )
+            self._safe_hook(
+                InstantCameraZoomSlider,
+                "InstantCameraZoomSlider",
+                "getCameraXResetZoom",
+                ZoomSliderResetZoomHook(self),
+            )
+
+        if SurfaceTextureClass:
+            self._safe_hook(
+                SurfaceTextureClass,
+                "SurfaceTexture",
+                "getTransformMatrix",
+                SurfaceTextureTransformHook(self),
+            )
+
+        self.load_status.append(
+            f"Classes: CameraXSession={CameraXSession is not None}, "
+            f"rebindMethod={self.rebind_camera_method is not None}, "
+            f"bindSingleMethod={self.bind_single_method is not None}, "
+            f"StateObserver={self._state_observer_hooked}({self._state_observer_status}), "
+            f"SelectorFilter={self._selector_filter_hooked}({self._selector_filter_status}), "
+            f"OutputConfigBuilder={OutputConfigBuilder is not None}, "
+            f"OutputConfigBuilderAlt={OutputConfigBuilderAlt is not None}, "
+            f"UseCase={UseCaseClass is not None}, "
+            f"LensSwitcher={CameraLensSwitcher is not None}, "
+            f"ZoomSlider={InstantCameraZoomSlider is not None}, "
+            f"InstantCameraViewBase={InstantCameraViewBase is not None}"
+        )
+
+        # Perform initial Camera2 scan (provider-less; refreshed with provider on first bind).
+        try:
+            self.discover_rear_lenses(provider=None)
+        except Exception as e:
+            self.logger.debug(f"Initial lens discovery deferred: {e}")
+
+        self.logger.info(f"{__name__} v{__version__} loaded")
+
+    def on_plugin_unload(self):
+        self.active_session = None
+        self.active_zoom_livedata = None
+        self.camera_surface_hashes.clear()
+        self.is_front_active = False
+        self.rebind_generation += 1
+        self.cooldown_timer_scheduled = False
+        self.reset_zoom_state(is_front=False, force_main_on_back=True)
+        self._clear_concurrent_cache()
+        self._clear_stabilization_cache()
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="Управление объективами (CameraX)"),
+            Switch(
+                key="vivo_x200_telephoto_enabled",
+                text="Включить переключение объективов",
+                subtext="Использование ширика и телевиков без сброса на фронтальную камеру",
+                default=True,
+                icon="msg_camera",
+                on_change=self.on_switch_changed,
+            ),
+            Switch(
+                key="auto_detect_lenses",
+                text="Автоопределение камер смартфона",
+                subtext="Автоматически находит объективы и их оптическую кратность (Camera2 API)",
+                default=True,
+                icon="msg_ab_search",
+                on_change=self.on_config_changed,
+            ),
+            Switch(
+                key="force_30fps_back",
+                text="Фиксировать 30 FPS на задней камере",
+                subtext="Отключает 60 FPS для стабильной работы EIS (если включён в exteraGram) и единой частоты кадров при переключении объективов",
+                default=True,
+                icon="msg_video",
+            ),
+            Switch(
+                key="vivo_x200_start_on_tele",
+                text="Сразу открывать камеру на телевике",
+                subtext="Старт задней камеры сразу с основного телеобъектива",
+                default=False,
+                icon="msg_zoomin",
+            ),
+            Input(
+                key="vivo_x200_max_zoom",
+                text="Максимальный зум (кроп)",
+                default="10.0",
+                subtext="Максимальная кратность приближения (5.0–30.0)",
+                icon="msg_zoomin",
+            ),
+            Text(
+                text="Скопировать диагностику камер устройства",
+                icon="msg_info",
+                on_click=self.on_copy_diagnostics,
+            ),
+            Divider(
+                text="Параметры ниже применяются, когда автоопределение выключено."
+            ),
+            Header(text="Ручная настройка объективов"),
+            Input(
+                key="vivo_x200_target_id",
+                text="ID основного телевика / перископа",
+                default="3",
+                subtext="Физический или отдельный ID задней камеры (для vivo X200 Pro = 3)",
+                icon="msg_edit",
+                on_change=self.on_config_changed,
+            ),
+            Input(
+                key="vivo_x200_tele_zoom",
+                text="Порог включения телевика (кратность)",
+                default="3.89",
+                subtext="Кратность зума для включения телевика (для vivo X200 Pro = 3.89)",
+                icon="msg_settings",
+                on_change=self.on_config_changed,
+            ),
+            Input(
+                key="vivo_x200_tele_base_fov",
+                text="Оптическая кратность телевика (калибровка)",
+                default="3.74",
+                subtext="Реальная оптика модуля для бесшовного кропа (для vivo X200 Pro = 3.74)",
+                icon="msg_zoomin",
+                on_change=self.on_config_changed,
+            ),
+            Input(
+                key="manual_tele2_spec",
+                text="Второй телевик (ID:порог:оптика)",
+                default="",
+                subtext="Необязательно, для смартфонов с 2 телевиками (пример: 4:5.0:4.9)",
+                icon="msg_add",
+                on_change=self.on_config_changed,
+            ),
+            Input(
+                key="manual_uw_spec",
+                text="Отдельный ширик (ID:оптика или мин. зум)",
+                default="",
+                subtext="Необязательно: мин. зум (0.67) или ID:оптика (2:0.6), если <1x не работает сам",
+                icon="msg_photos",
+                on_change=self.on_config_changed,
+            ),
+        ]
+
+    def on_switch_changed(self, *args):
+        self._clear_concurrent_cache()
+        self._clear_stabilization_cache()
+        enabled = bool(args[0]) if args else self.is_plugin_enabled()
+        if not enabled:
+            self.rebind_generation += 1
+            self.desired_aux_lens = None
+            self.is_switching_lens = False
+            if self.active_session is not None and not self.is_front_active:
+                self._force_rebind_now(self.active_session)
+            else:
+                self.reset_zoom_state(is_front=self.is_front_active, force_main_on_back=True)
+        elif self.active_session is not None and not self.is_front_active:
+            self.on_config_changed()
+
+    def _force_rebind_now(self, session):
+        if session is None or self.is_front_active or self.rebind_camera_method is None:
+            return
+        self.last_rebind_time = 0.0
+
+        def _run():
+            try:
+                if (
+                    self.active_session is not None
+                    and _same_java_obj(session, self.active_session)
+                    and not self.is_front_active
+                    and not self._read_session_is_front(session)
+                    and get_private_field(session, "provider") is not None
+                    and not bool(get_private_field(session, "isBinding"))
+                ):
+                    self.is_internal_rebind = True
+                    self.last_rebind_time = time.monotonic()
+                    _invoke_method(self.rebind_camera_method, session)
+            except Exception as e:
+                self.logger.error(f"Rebind on switch failed: {e}")
+            finally:
+                self.is_internal_rebind = False
+                self.rebind_in_progress = False
+
+        run_on_ui_thread(_run)
+
+    def on_config_changed(self, *args):
+        self.failed_aux_ids.clear()
+        self.aux_fail_counts.clear()
+        self.discovery_done_with_provider = False
+        provider = None
+        if self.active_session is not None:
+            try:
+                provider = get_private_field(self.active_session, "provider")
+            except Exception:
+                provider = None
+        try:
+            self.discover_rear_lenses(provider=provider)
+        except Exception as e:
+            self.logger.error(f"Lens rediscovery failed: {e}")
+        if (
+            self.is_plugin_enabled()
+            and self.active_session is not None
+            and not self.is_front_active
+        ):
+            target = self.choose_aux_lens(self.current_zoom_ratio, current=None)
+            self.desired_aux_lens = target
+            if not self._same_lens(self.bound_aux_lens, target):
+                self.is_switching_lens = True
+            self.trigger_rebind(self.active_session)
+
+    def on_copy_diagnostics(self, *args):
+        provider = None
+        if self.active_session is not None:
+            try:
+                provider = get_private_field(self.active_session, "provider")
+            except Exception:
+                provider = None
+        # Preserve provider-backed discovery when diagnostics are copied after camera closes.
+        if provider is not None or not self.discovery_done:
+            try:
+                self.discover_rear_lenses(provider=provider)
+            except Exception as e:
+                self.diagnostics_lines = [f"Diagnostics error: {e}"]
+        lines = list(self.diagnostics_lines)
+        lines.extend(self.load_status)
+
+        ok_hooks = 0
+        total_overloads = 0
+        missed_hooks: List[str] = []
+        err_hooks: List[str] = []
+        for key, val in self.hook_audit.items():
+            if isinstance(val, int):
+                if val > 0:
+                    ok_hooks += 1
+                    total_overloads += val
+                else:
+                    missed_hooks.append(key)
+            elif val == "ok":
+                ok_hooks += 1
+            else:
+                err_hooks.append(f"{key}({val})")
+        lines.append(
+            f"Hook audit: ok={ok_hooks}/{len(self.hook_audit)} (overloads={total_overloads})"
+        )
+        if missed_hooks:
+            lines.append("Hooks missed (0 matches): " + ", ".join(missed_hooks))
+        if err_hooks:
+            lines.append("Hooks errored: " + ", ".join(err_hooks))
+
+        lines.append(
+            f"State: front={self.is_front_active}, zoom={self.current_zoom_ratio:.2f}, "
+            f"desired={self.desired_aux_lens.camera_id if self.desired_aux_lens else None}, "
+            f"bound={self.bound_aux_lens.camera_id if self.bound_aux_lens else None}, "
+            f"failed={sorted(self.failed_aux_ids)}, "
+            f"withProvider={self.discovery_done_with_provider}, "
+            f"rebindMethod={self.rebind_camera_method is not None}, "
+            f"bindSingleMethod={self.bind_single_method is not None}"
+        )
+        lines.append(f"Hook counts: {self.hook_counts}")
+        if self.trace_events:
+            lines.append("Recent events:")
+            lines.extend(self.trace_events[-15:])
+        report = "\n".join(lines) if lines else "Нет данных о камерах"
+        copy_to_clipboard(report)
